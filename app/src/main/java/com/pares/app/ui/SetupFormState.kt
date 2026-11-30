@@ -34,9 +34,7 @@ internal fun rememberSetupForm(pairing: PairingConfig, showSetup: Boolean): Setu
     ssidOverrideState = rememberSaveable(pairing.officeSsid) { mutableStateOf<String?>(null) },
     hostState = rememberSaveable(pairing.host) { mutableStateOf(pairing.host) },
     portState = rememberSaveable(pairing.port) { mutableStateOf(pairing.port.toString()) },
-    userState = rememberSaveable(pairing.inboxUser) {
-        mutableStateOf(if (!pairing.isConfigured && pairing.inboxUser == "pp-sync") "" else pairing.inboxUser)
-    },
+    userState = rememberSaveable(pairing.inboxUser) { mutableStateOf(pairing.inboxUser) },
     hostKeyState = rememberSaveable(pairing.hostPubKey) { mutableStateOf(pairing.hostPubKey) },
     hostKeyFocusedState = remember(showSetup) { mutableStateOf(false) },
     hostKeyEditedState = rememberSaveable(pairing.hostPubKey) { mutableStateOf(false) },

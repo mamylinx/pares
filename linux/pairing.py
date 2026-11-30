@@ -11,7 +11,7 @@ import stat
 from local_storage import AUTHORIZED, CONFIG, RECEIVER, atomic_write, directory, lock, read_private_text
 from workspace_filesystem import settings_for
 
-MARKER = b"pp-sync-managed-"
+MARKER = b"pares-managed-"
 
 
 def read_authorized():
@@ -31,7 +31,7 @@ def update_authorized(transform):
     if os.geteuid() == 0:
         raise ValueError("Run Pares Setup as your regular Linux user")
     directory(AUTHORIZED.parent)
-    with lock(AUTHORIZED.with_name(".pp-sync.lock")):
+    with lock(AUTHORIZED.with_name(".pares.lock")):
         original, snapshot, mode = read_authorized()
         updated = transform(original)
         if updated == original:
@@ -67,7 +67,7 @@ def managed_entries():
 
 def managed_fingerprint(line):
     match = re.fullmatch(
-        rb'restrict,command="[^\r\n]+" ssh-ed25519 ([A-Za-z0-9+/=]+) pp-sync-managed-([0-9a-f]{64})',
+        rb'restrict,command="[^\r\n]+" ssh-ed25519 ([A-Za-z0-9+/=]+) ' + MARKER + rb'([0-9a-f]{64})',
         line.rstrip(b"\r\n"),
     )
     if match:

@@ -6,7 +6,8 @@ import sys
 from local_storage import lock
 from workspace_operations import Workspace
 
-CONTROL = "pp-sync-workspace-v1"
+# The Android client sends this protocol identifier over SSH.
+CONTROL = "pares-workspace-v1"
 DAEMON = "rsync --server --daemon ."
 MAX_REQUEST = 64 * 1024
 

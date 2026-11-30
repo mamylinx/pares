@@ -22,8 +22,10 @@ internal data class WorkspacePlan(
     val reviews: List<WorkspaceReview>,
 )
 
+internal const val WORKSPACE_PARTIAL_DIR = ".pares-partials"
+
 internal fun workspaceName(name: String): Boolean =
-    name.isNotEmpty() && name !in setOf(".", "..", ".pp-sync-partials") &&
+    name.isNotEmpty() && name !in setOf(".", "..", WORKSPACE_PARTIAL_DIR) &&
         name.last() !in " ." && name.none { it < ' ' || it in "/\\:*?\"<>|" } &&
         name.toByteArray().size <= 255
 

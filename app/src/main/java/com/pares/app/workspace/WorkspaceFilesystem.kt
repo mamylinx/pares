@@ -14,7 +14,6 @@ import org.json.JSONObject
 
 internal object WorkspaceFilesystem {
     val root: File get() = File(Environment.getExternalStorageDirectory(), "Documents/pares")
-    private const val partials = ".pp-sync-partials"
 
     fun resolveRoot(path: String?): File =
         if (path.isNullOrBlank()) root else File(path)
@@ -48,7 +47,7 @@ internal object WorkspaceFilesystem {
     fun workArea(keyFile: File, folder: File): File {
         val id = keyFile.name
         check(id.matches(Regex("[a-f0-9-]{36}"))) { "Invalid workspace pairing identity" }
-        val work = File(folder.parentFile, ".pp-sync-workspace/$id")
+        val work = File(folder.parentFile, ".pares-workspace/$id")
         check((work.isDirectory || work.mkdirs()) && work.canonicalFile == work.absoluteFile) {
             "Cannot open private workspace recovery"
         }
@@ -144,7 +143,7 @@ internal object WorkspaceFilesystem {
         return a.size - b.size
     }
 
-    fun partialArgument(): String = "--partial-dir=$partials"
+    fun partialArgument(): String = "--partial-dir=$WORKSPACE_PARTIAL_DIR"
 
     fun publish(step: WorkspaceStep, target: File, stage: File, backup: File, device: Long) {
         fun identity(file: File) = observed(file, device)

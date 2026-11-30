@@ -2,7 +2,7 @@
 Type=Application
 Name=Pares Setup
 Comment=Pair your Android phone for shared-folder sync
-Exec=pp-sync-setup
-Icon=folder-sync
+Exec=pares-setup
+Icon=pares
 Terminal=false
 Categories=Utility;

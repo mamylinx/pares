@@ -124,7 +124,7 @@ internal object LanDiscovery {
             dbclient.absolutePath,
             "-o", "BatchMode=yes",
             "-p", port.toString(),
-            "-l", "pp-sync-probe",
+            "-l", "pares-probe",
             ip,
             "true",
         ).apply {

@@ -12,9 +12,9 @@ import stat
 import tempfile
 
 
-CONFIG = Path.home() / ".config" / "pp-sync"
+CONFIG = Path.home() / ".config" / "pares"
 AUTHORIZED = Path.home() / ".ssh" / "authorized_keys"
-RECEIVER = Path(__file__).resolve().with_name("pp-sync-receiver")
+RECEIVER = Path(__file__).resolve().with_name("pares-receiver")
 
 
 def directory(path, mode=0o700):

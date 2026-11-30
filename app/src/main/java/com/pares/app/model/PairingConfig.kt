@@ -4,7 +4,7 @@ data class PairingConfig(
     val officeSsid: String = "",
     val host: String = "",
     val port: Int = 22,
-    val inboxUser: String = "pp-sync",
+    val inboxUser: String = "",
     val inboxKeyPath: String = "",
     val hostPubKey: String = "",
     val syncFolder: String = "",

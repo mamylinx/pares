@@ -13,7 +13,8 @@ import tempfile
 from local_storage import AUTHORIZED, CONFIG, RECEIVER, atomic_write, directory, validate_directory
 
 MAX_ENTRIES = 10000
-PARTIALS = ".pp-sync-partials"
+# The Android client uses this name for rsync partial transfers.
+PARTIALS = ".pares-partials"
 
 
 def sync_directory(path):
@@ -95,7 +96,7 @@ def state_path(root, fingerprint):
         raise ValueError("Workspace parent must be a directory")
     if (parent_info.st_mode & stat.S_IWOTH) and not (parent_info.st_mode & stat.S_ISVTX):
         raise ValueError("Workspace parent directory must not be world-writable without sticky bit")
-    work = directory(root.parent / (".pp-sync-" + fingerprint))
+    work = directory(root.parent / (".pares-" + fingerprint))
     if work.stat().st_dev != root.stat().st_dev or stat.S_IMODE(work.stat().st_mode) & 0o077:
         raise ValueError("Recovery must be private and on the workspace filesystem")
     return work

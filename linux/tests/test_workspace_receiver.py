@@ -14,7 +14,7 @@ from local_storage import directory, read_private_text
 from ssh_status import detect_ssh_port
 from workspace_filesystem import copy_snapshot, inventory, publication, rename_new, state_path
 from workspace_operations import Workspace
-from workspace_receiver import serve
+from workspace_receiver import CONTROL, serve
 
 
 def identity(value):
@@ -158,7 +158,7 @@ class WorkspaceReceiverTest(unittest.TestCase):
         fake_stdin = type("Stdin", (), {"buffer": io.BytesIO(deep)})()
         stdout = io.StringIO()
         with patch("sys.stdin", fake_stdin), patch("sys.stdout", stdout):
-            rc = serve(settings, "a" * 64, "pp-sync-workspace-v1")
+            rc = serve(settings, "a" * 64, CONTROL)
         self.assertEqual(rc, 0)
         payload = json.loads(stdout.getvalue())
         self.assertFalse(payload["ok"])

@@ -92,7 +92,7 @@ internal class PairingFiles(private val filesDir: File) {
             officeSsid = json.optString("officeSsid"),
             host = json.optString("host"),
             port = json.optInt("port", 22),
-            inboxUser = json.optString("inboxUser", "pp-sync"),
+            inboxUser = json.optString("inboxUser"),
             inboxKeyPath = json.optString("inboxKeyPath"),
             hostPubKey = json.optString("hostPubKey"),
             syncFolder = json.optString("syncFolder").takeIf { !json.isNull("syncFolder") && it.isNotBlank() } ?: "",

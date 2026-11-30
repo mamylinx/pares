@@ -19,7 +19,7 @@ internal class WorkspaceSshTransport(
     )
 
     fun control(action: String, request: JSONObject = JSONObject()): JSONObject {
-        val response = JSONObject(command(transport + listOf(config.host, "pp-sync-workspace-v1"), request.put("action", action).toString()))
+        val response = JSONObject(command(transport + listOf(config.host, "pares-workspace-v1"), request.put("action", action).toString()))
         check(response.getBoolean("ok")) { response.optString("error", "Linux workspace operation failed") }
         return response
     }
