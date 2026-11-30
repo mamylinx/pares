@@ -1,8 +1,10 @@
-<img src="assets/branding/pares-google-play-icon.png" alt="Pares logo" width="112" height="112" align="right">
+<p align="center">
+  <img src="assets/branding/pares-google-play-icon.png" alt="Pares logo" width="112" height="112">
+</p>
 
-# Pares
+<h1 align="center">Pares</h1>
 
-**Sync one folder between an Android phone and a Linux workstation over Wi-Fi.**
+<p align="center"><strong>Sync one folder between an Android phone and a Linux workstation over Wi-Fi.</strong></p>
 
 Copying a document to your phone is easy. Once you edit it there, you have to remember which copy is current and move it back. Pares gives the two devices a shared workspace. Save a file on either device and run a sync to bring the other copy up to date. Files travel directly between the phone and workstation over SSH, so there’s no cloud account or hosted storage to set up.
 
