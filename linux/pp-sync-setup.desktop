@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pares Setup
+Comment=Pair your Android phone for shared-folder sync
+Exec=pp-sync-setup
+Icon=folder-sync
+Terminal=false
+Categories=Utility;

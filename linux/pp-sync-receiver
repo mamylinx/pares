@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -BEs
+"""Forced SSH receiver. Only shared-folder workspace sessions enter the transfer path."""
+
+import json
+import os
+import re
+import sys
+
+from pairing import CONFIG, read_private_text
+
+
+def serve(fingerprint):
+    if os.geteuid() == 0 or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        return 1
+    command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    settings = json.loads(read_private_text(CONFIG / f"{fingerprint}.json"))
+    if not isinstance(settings, dict) or settings.get("version") != 2:
+        return 1
+    from workspace_receiver import serve as serve_workspace
+    return serve_workspace(settings, fingerprint, command)
+
+
+def main():
+    if len(sys.argv) == 2:
+        return serve(sys.argv[1])
+    return 1
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Pares receiver: {error}", file=sys.stderr)
+        sys.exit(1)

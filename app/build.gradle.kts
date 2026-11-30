@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 
 plugins {
     id("com.android.application")
@@ -13,9 +14,54 @@ val keyProperties = Properties().apply {
     }
 }
 
+val androidRsync = "com.nerdoftheherd:android-rsync:3.5.2"
+val androidDropbear = "com.nerdoftheherd:android-dropbear:2026.94"
+
+abstract class GenerateLibraryLicenses : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val appLicense: RegularFileProperty
+
+    @get:Input
+    abstract val libraries: ListProperty<String>
+
+    @get:Input
+    abstract val nativeLibraries: ListProperty<String>
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val packagedLibraries = libraries.get()
+        val nativeNotices = nativeLibraries.get()
+        val apacheLibraries = packagedLibraries - nativeNotices.toSet()
+        val unrecognized = apacheLibraries.filterNot { library ->
+            val (group, module) = library.split(':')
+            group.startsWith("androidx.") ||
+                (group == "org.jetbrains.kotlin" && module.startsWith("kotlin-stdlib")) ||
+                (group == "org.jetbrains.kotlinx" && module.startsWith("kotlinx-coroutines-")) ||
+                (group == "org.jetbrains" && module == "annotations") ||
+                (group == "com.google.guava" && module == "listenablefuture")
+        }
+        check(unrecognized.isEmpty()) { "Add license notices for: ${unrecognized.joinToString()}" }
+        val output = outputDirectory.file("licenses/apache-libraries.txt").get().asFile
+        output.parentFile.mkdirs()
+        output.writeText(apacheLibraries.joinToString("\n", postfix = "\n"))
+        appLicense.get().asFile.copyTo(output.resolveSibling("pares-mit.txt"), overwrite = true)
+    }
+}
+
 android {
     namespace = "com.ppsync.app"
     compileSdk = 35
+    ndkVersion = "29.0.13846066"
+
+    externalNativeBuild {
+        ndkBuild {
+            path = file("src/main/jni/Android.mk")
+        }
+    }
 
     defaultConfig {
         applicationId = "com.ppsync.app"
@@ -23,6 +69,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "com.ppsync.app.WorkspaceSmoke"
     }
 
     signingConfigs {
@@ -82,6 +129,25 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    implementation("com.nerdoftheherd:android-rsync:3.5.2")
-    implementation("com.nerdoftheherd:android-dropbear:2026.94")
+    implementation(androidRsync)
+    implementation(androidDropbear)
+}
+
+androidComponents {
+    onVariants { variant ->
+        val variantName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val licenses = tasks.register<GenerateLibraryLicenses>("generate${variantName}LibraryLicenses") {
+            appLicense.set(rootProject.layout.projectDirectory.file("LICENSE"))
+            libraries.set(variant.runtimeConfiguration.incoming.artifacts.resolvedArtifacts.map { artifacts ->
+                artifacts.mapNotNull { artifact ->
+                    val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier
+                        ?: return@mapNotNull null
+                    "${module.group}:${module.module}:${module.version}"
+                }.distinct().sorted()
+            })
+            nativeLibraries.set(listOf(androidRsync, androidDropbear))
+            outputDirectory.set(layout.buildDirectory.dir("generated/libraryLicenses/${variant.name}"))
+        }
+        checkNotNull(variant.sources.assets).addGeneratedSourceDirectory(licenses, GenerateLibraryLicenses::outputDirectory)
+    }
 }

@@ -16,9 +16,12 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.util.AtomicFile
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,18 +29,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+internal const val WIFI_UNAVAILABLE = "No active Wi-Fi connection"
 
 class PpSyncApplication : Application() {
     val syncRunner: SyncRunner by lazy { SyncRunner(this) }
@@ -63,9 +67,7 @@ data class PairingConfig(
     val inboxUser: String = "pp-sync",
     val inboxKeyPath: String = "",
     val hostPubKey: String = "",
-    val outboxUser: String? = null,
-    val outboxKeyPath: String? = null,
-    val outboxEnabled: Boolean = false,
+    val syncFolder: String = "",
 ) {
     val isConfigured: Boolean
         get() = officeSsid.isNotBlank() &&
@@ -88,8 +90,6 @@ data class RunRecord(
 )
 
 data class RunLogState(
-    val lastSuccessInboxEpochMs: Long? = null,
-    val lastSuccessOutboxEpochMs: Long? = null,
     val runs: List<RunRecord> = emptyList(),
 )
 
@@ -100,14 +100,28 @@ data class BinaryProbeResult(
     val output: String,
 )
 
+private data class ProcessResult(
+    val exitCode: Int,
+    val timedOutReason: String?,
+    val outputTail: String,
+)
+
 data class UiSyncState(
     val pairing: PairingConfig = PairingConfig(),
-    val inboxPublicKey: String = "",
     val runLog: RunLogState = RunLogState(),
     val isRunning: Boolean = false,
     val statusMessage: String = "Idle",
     val notificationSuppressed: Boolean = false,
     val binaryProbes: List<BinaryProbeResult> = emptyList(),
+    val pendingPairing: PairingConfig? = null,
+    val pendingPublicKey: String = "",
+    val pairingVerified: Boolean = false,
+    val pairingFeedback: String = "",
+    val isVerifyingPairing: Boolean = false,
+    val isDiscoveringHost: Boolean = false,
+    val hasPreviousPairing: Boolean = false,
+    val workspaceReviews: List<WorkspaceReview> = emptyList(),
+    val workspaceRecoveryPending: Boolean = false,
 )
 
 class SyncRunner(private val context: Context) {
@@ -117,19 +131,20 @@ class SyncRunner(private val context: Context) {
         private const val CHANNEL_ID = "pp_sync_status"
         private const val NOTIFICATION_ID = 1001
         private const val PAIRING_FILE = "pairing.json"
+        private const val PENDING_PAIRING_FILE = "pending_pairing.json"
+        private const val PREVIOUS_PAIRING_FILE = "previous_pairing.json"
         private const val RUN_LOG_FILE = "run_log.json"
-        private const val MAX_RUN_RECORDS = 100
+        private const val MAX_RUN_RECORDS = 10
         private const val MIN_FREE_BYTES = 50L * 1024L * 1024L
         private const val CONNECT_DEADLINE_MS = 10_000L
         private const val IDLE_DEADLINE_MS = 60_000L
-
-        val INBOX_DIR: File
-            get() = File(Environment.getExternalStorageDirectory(), "Documents/Inbox")
+        private const val WIFI_SSID_TIMEOUT_MS = 1_500L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeRun = AtomicBoolean(false)
     private val fileLock = Any()
+    private val networkBindingLock = Any()
 
     private val sshHomeDir: File
         get() = File(context.filesDir, "ssh").apply { mkdirs() }
@@ -137,11 +152,8 @@ class SyncRunner(private val context: Context) {
     private val sshDotDir: File
         get() = File(sshHomeDir, ".ssh").apply { mkdirs() }
 
-    private val inboxKeyFile: File
-        get() = File(sshHomeDir, "inbox_ed25519")
-
-    private val inboxPubFile: File
-        get() = File(sshHomeDir, "inbox_ed25519.pub")
+    private val pendingKeyRoot: File
+        get() = File(sshHomeDir, "managed").apply { mkdirs() }
 
     private val knownHostsFile: File
         get() = File(sshDotDir, "known_hosts")
@@ -159,10 +171,15 @@ class SyncRunner(private val context: Context) {
             writeKnownHosts(pairing)
         }
         val runLog = readRunLog()
-        val pubKey = if (inboxPubFile.exists()) inboxPubFile.readText().trim() else ""
+        val pending = readPendingPairing()?.takeUnless { it.inboxKeyPath == pairing.inboxKeyPath }
+        val workspaceState = loadWorkspaceState(pairing)
         return UiSyncState(
             pairing = pairing,
-            inboxPublicKey = pubKey,
+            pendingPairing = pending,
+            pendingPublicKey = pending?.let(::readManagedPublicKey).orEmpty(),
+            hasPreviousPairing = readPairingRecord(PREVIOUS_PAIRING_FILE)?.isConfigured == true,
+            workspaceReviews = workspaceState?.reviews.orEmpty(),
+            workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
             runLog = runLog,
             notificationSuppressed = !canPostNotifications(),
         )
@@ -199,68 +216,393 @@ class SyncRunner(private val context: Context) {
         }
     }
 
-    fun generateInboxKeyPair(): Result<String> = runCatching {
-        val dropbearKey = resolveNativeBinary("libdropbearkey.so", "dropbearkey")
-            ?: error("dropbearkey binary not found in ${context.applicationInfo.nativeLibraryDir}")
-
-        if (inboxKeyFile.exists()) inboxKeyFile.delete()
-        if (inboxPubFile.exists()) inboxPubFile.delete()
-
-        val process = ProcessBuilder(dropbearKey.absolutePath, "-t", "ed25519", "-f", inboxKeyFile.absolutePath)
-            .redirectErrorStream(true)
-            .start()
-        val output = process.inputStream.bufferedReader().readText()
-        val exit = process.waitFor()
-        if (exit != 0) {
-            error("dropbearkey exited with $exit: $output")
-        }
-
-        val pubLine = output.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("ssh-ed25519 ") }
-            ?: error("Could not parse ssh-ed25519 public key from dropbearkey output")
-
-        inboxPubFile.writeText("$pubLine\n")
-        val updatedPairing = _state.value.pairing.copy(inboxKeyPath = inboxKeyFile.absolutePath)
-        savePairing(updatedPairing)
-        _state.value = _state.value.copy(
-            pairing = updatedPairing,
-            inboxPublicKey = pubLine,
-        )
-        pubLine
-    }
-
-    fun savePairing(config: PairingConfig) {
-        val effective = config.copy(
-            inboxKeyPath = config.inboxKeyPath.ifBlank { inboxKeyFile.absolutePath },
-        )
-        synchronized(fileLock) {
-            val json = JSONObject().apply {
-                put("officeSsid", effective.officeSsid.trim())
-                put("host", effective.host.trim())
-                put("port", effective.port)
-                put("inboxUser", effective.inboxUser.trim())
-                put("inboxKeyPath", effective.inboxKeyPath)
-                put("hostPubKey", effective.hostPubKey.trim())
-                put("outboxUser", effective.outboxUser ?: JSONObject.NULL)
-                put("outboxKeyPath", effective.outboxKeyPath ?: JSONObject.NULL)
-                put("outboxEnabled", effective.outboxEnabled)
+    private fun writePairing(name: String, config: PairingConfig) {
+        val json = JSONObject().apply {
+            put("version", 3)
+            put("officeSsid", config.officeSsid.trim())
+            put("host", config.host.trim())
+            put("port", config.port)
+            put("inboxUser", config.inboxUser.trim())
+            put("inboxKeyPath", config.inboxKeyPath)
+            put("hostPubKey", config.hostPubKey.trim())
+            if (config.syncFolder.isNotBlank()) {
+                put("syncFolder", config.syncFolder.trim())
             }
-            File(context.filesDir, PAIRING_FILE).writeText(json.toString(2))
-            writeKnownHosts(effective)
         }
-        _state.value = _state.value.copy(pairing = effective)
+        val file = AtomicFile(File(context.filesDir, name))
+        val stream = file.startWrite()
+        try {
+            stream.write(json.toString(2).toByteArray())
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            throw error
+        }
     }
+
+    fun generateManagedKey(syncFolder: String = ""): Result<Unit> = runCatching {
+        synchronized(fileLock) {
+            check(!_state.value.isVerifyingPairing) { "Wait for the pairing check to finish" }
+            val pending = _state.value.pendingPairing
+            check(pending == null) { "Cancel the pending pairing before generating another key" }
+            val generator = resolveNativeBinary("libdropbearkey.so", "dropbearkey")
+                ?: error("Missing dropbearkey")
+            val key = File(pendingKeyRoot, UUID.randomUUID().toString())
+            try {
+                val process = ProcessBuilder(generator.absolutePath, "-t", "ed25519", "-f", key.absolutePath)
+                    .redirectErrorStream(true)
+                    .start()
+                val output = process.inputStream.bufferedReader().readText()
+                check(process.waitFor() == 0) { "Could not generate the phone key" }
+                val publicKey = output.lineSequence().map(String::trim)
+                    .firstOrNull { it.startsWith("ssh-ed25519 ") } ?: error("Public key is missing")
+                File("${key.path}.pub").writeText(publicKey)
+                val chosenFolder = syncFolder.trim().ifBlank { _state.value.pairing.syncFolder }
+                val config = (_state.value.pairing).copy(
+                    inboxKeyPath = key.absolutePath,
+                    syncFolder = chosenFolder,
+                )
+                writePairing(PENDING_PAIRING_FILE, config)
+                _state.value = _state.value.copy(pendingPairing = config, pendingPublicKey = publicKey)
+            } catch (error: Exception) {
+                key.delete()
+                File("${key.path}.pub").delete()
+                throw error
+            }
+        }
+    }
+
+    fun verifyManagedPairing(ssid: String, host: String, port: Int?, user: String, hostKey: String, syncFolder: String = "") {
+        val config = synchronized(fileLock) {
+            if (!activeRun.compareAndSet(false, true)) {
+                _state.value = _state.value.copy(pairingFeedback = "Wait for the current transfer to finish")
+                return
+            }
+            try {
+                val pending = readPendingPairing() ?: error("Generate a phone key first")
+                val destination = host.trim()
+                val username = user.trim()
+                require(port != null && port in 1..65535) { "Enter a valid SSH port" }
+                require(destination.matches(Regex("[A-Za-z0-9][A-Za-z0-9.-]*"))) {
+                    "Enter a hostname or IPv4 address"
+                }
+                require(username.matches(Regex("[A-Za-z_][A-Za-z0-9_.-]*[$]?"))) {
+                    "Enter the Linux username"
+                }
+                require(ssid.isNotBlank()) { "Enter the Wi-Fi SSID" }
+                val key = hostKey.trim()
+                require(LanDiscovery.parseHostKeyTokens(key) != null) {
+                    "Paste the verified workstation SSH public host key"
+                }
+                val folder = WorkspaceFilesystem.resolveRoot(syncFolder)
+                val storageRoot = Environment.getExternalStorageDirectory().canonicalFile
+                val canonicalParent = folder.parentFile?.canonicalFile
+                require(folder.canonicalFile != storageRoot && canonicalParent != null) {
+                    "Choose a subfolder inside device storage, not the storage root itself"
+                }
+                val staged = pending.copy(
+                    officeSsid = ssid.trim(),
+                    host = destination,
+                    port = port,
+                    inboxUser = username,
+                    hostPubKey = key,
+                    syncFolder = folder.absolutePath,
+                )
+                writePairing(PENDING_PAIRING_FILE, staged)
+                _state.value = _state.value.copy(
+                    pendingPairing = staged,
+                    isVerifyingPairing = true,
+                    pairingVerified = false,
+                    pairingFeedback = "Checking both directions…",
+                )
+                staged
+            } catch (error: Exception) {
+                activeRun.set(false)
+                _state.value = _state.value.copy(
+                    pairingVerified = false,
+                    pairingFeedback = error.message ?: "Could not stage pairing",
+                )
+                return
+            }
+        }
+        scope.launch {
+            val result = runCatching {
+                verifyWorkspacePairing(config)
+            }
+            synchronized(fileLock) {
+                _state.value = _state.value.copy(
+                    isVerifyingPairing = false,
+                    pairingVerified = result.isSuccess,
+                    pairingFeedback = result.fold(
+                        onSuccess = { "Both directions verified. Activate this pairing to switch." },
+                        onFailure = { it.message ?: "Pairing verification failed" },
+                    ),
+                )
+                activeRun.set(false)
+            }
+        }
+    }
+
+    fun discoverWorkstationIp(
+        ssid: String,
+        port: Int?,
+        hostKey: String,
+        onFound: (String) -> Unit,
+    ) {
+        synchronized(fileLock) {
+            if (_state.value.isDiscoveringHost || _state.value.isVerifyingPairing) return
+            val validPort = port?.takeIf { it in 1..65535 }
+            if (ssid.isBlank()) {
+                _state.value = _state.value.copy(pairingFeedback = "Enter the Wi-Fi SSID first")
+                return
+            }
+            if (validPort == null) {
+                _state.value = _state.value.copy(pairingFeedback = "Enter a valid SSH port")
+                return
+            }
+            if (LanDiscovery.parseHostKeyTokens(hostKey) == null) {
+                _state.value = _state.value.copy(pairingFeedback = "Paste the workstation SSH public host key first")
+                return
+            }
+            _state.value = _state.value.copy(
+                isDiscoveringHost = true,
+                pairingFeedback = "Scanning Wi-Fi for workstation…",
+            )
+        }
+        scope.launch {
+            val result = runCatching {
+                val validPort = port ?: 22
+                val cm = context.getSystemService(ConnectivityManager::class.java)
+                val (network, observed) = probeOfficeWifiNetwork(cm, ssid.trim())
+                checkNotNull(network) { describeWifiBlock(observed, ssid.trim()) }
+                val dbclient = resolveNativeBinary("libdbclient.so", "dbclient")
+                    ?: error("Missing dbclient")
+                withWorkspaceNetwork(cm, network) {
+                    LanDiscovery.discoverByHostKey(cm, network, dbclient, validPort, hostKey, context.cacheDir)
+                }
+            }
+            val foundIp = result.getOrNull()
+            if (foundIp != null) {
+                LanDiscovery.postMain { onFound(foundIp) }
+            }
+            _state.value = _state.value.copy(
+                isDiscoveringHost = false,
+                pairingFeedback = result.fold(
+                    onSuccess = { ip ->
+                        if (ip != null) "Found workstation at $ip"
+                        else "No workstation matching that SSH host key found on ${ssid.trim()}"
+                    },
+                    onFailure = { it.message ?: "Workstation discovery failed" },
+                ),
+            )
+        }
+    }
+
+    fun switchAndroidSyncFolder(syncFolder: String) {
+        val (updated, tempFile) = synchronized(fileLock) {
+            if (!activeRun.compareAndSet(false, true)) {
+                _state.value = _state.value.copy(pairingFeedback = "Wait for the current transfer to finish")
+                return
+            }
+            try {
+                check(_state.value.pendingPairing == null) { "Cancel the pending pairing first" }
+                val current = readPairing()
+                check(current.isConfigured) { "Set up a shared-folder pairing first" }
+                val folder = WorkspaceFilesystem.resolveRoot(syncFolder)
+                val storageRoot = Environment.getExternalStorageDirectory().canonicalFile
+                val canonicalParent = folder.parentFile?.canonicalFile
+                require(folder.canonicalFile != storageRoot && canonicalParent != null) {
+                    "Choose a subfolder inside device storage, not the storage root itself"
+                }
+                val candidate = current.copy(syncFolder = folder.absolutePath)
+                val temp = File(context.filesDir, "workspace-${File(current.inboxKeyPath).name}.pending.json")
+                temp.delete()
+                _state.value = _state.value.copy(
+                    isVerifyingPairing = true,
+                    pairingFeedback = "Checking new Android sync folder…",
+                )
+                candidate to temp
+            } catch (error: Exception) {
+                activeRun.set(false)
+                _state.value = _state.value.copy(
+                    pairingFeedback = error.message ?: "Could not switch sync folder",
+                )
+                return
+            }
+        }
+        scope.launch {
+            val tempStore = WorkspaceStore(tempFile)
+            val result = runCatching { verifyWorkspacePairing(updated, tempStore, expectedSsid = null) }
+            synchronized(fileLock) {
+                try {
+                    if (result.isSuccess) {
+                        workspaceStore(updated).save(tempStore.load())
+                        writePairing(PAIRING_FILE, updated)
+                        _state.value = _state.value.copy(
+                            pairing = updated,
+                            workspaceReviews = emptyList(),
+                            workspaceRecoveryPending = false,
+                            isVerifyingPairing = false,
+                            pairingFeedback = "Android sync folder updated.",
+                        )
+                    } else {
+                        _state.value = _state.value.copy(
+                            isVerifyingPairing = false,
+                            pairingFeedback = result.exceptionOrNull()?.message ?: "Could not switch sync folder",
+                        )
+                    }
+                } finally {
+                    tempFile.delete()
+                    activeRun.set(false)
+                }
+            }
+        }
+    }
+
+    fun confirmManagedPairing(): Result<Unit> = runCatching {
+        synchronized(fileLock) {
+            check(!activeRun.get()) { "Wait for the current transfer to finish" }
+            check(_state.value.pairingVerified) { "Verify both directions first" }
+            val pending = readPendingPairing() ?: error("Pending pairing is missing")
+            val previous = readPairing()
+            if (previous.isConfigured) writePairing(PREVIOUS_PAIRING_FILE, previous)
+            writePairing(PAIRING_FILE, pending)
+            AtomicFile(File(context.filesDir, PENDING_PAIRING_FILE)).delete()
+            val workspaceState = loadWorkspaceState(pending)
+            _state.value = _state.value.copy(
+                pairing = pending,
+                workspaceReviews = workspaceState?.reviews.orEmpty(),
+                workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
+                pendingPairing = null,
+                pendingPublicKey = "",
+                pairingVerified = false,
+                hasPreviousPairing = previous.isConfigured || _state.value.hasPreviousPairing,
+                pairingFeedback = "Pairing activated. Remove the retired phone key on Linux when ready.",
+            )
+        }
+    }
+
+    fun restorePreviousPairing(): Result<Unit> = runCatching {
+        synchronized(fileLock) {
+            check(!activeRun.get()) { "Wait for the current transfer to finish" }
+            check(_state.value.pendingPairing == null) { "Cancel the pending pairing first" }
+            val previous = readPairingRecord(PREVIOUS_PAIRING_FILE)
+                ?: error("Previous pairing is missing")
+            check(previous.isConfigured) { "Previous pairing is incomplete" }
+            writePairing(PAIRING_FILE, previous)
+            AtomicFile(File(context.filesDir, PREVIOUS_PAIRING_FILE)).delete()
+            val workspaceState = loadWorkspaceState(previous)
+            _state.value = _state.value.copy(
+                pairing = previous, hasPreviousPairing = false,
+                workspaceReviews = workspaceState?.reviews.orEmpty(),
+                workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
+            )
+        }
+    }
+
+    fun cancelManagedPairing(): Result<Unit> = runCatching {
+        synchronized(fileLock) {
+            check(!_state.value.isVerifyingPairing) { "Wait for the pairing check to finish" }
+            val pending = readPendingPairing()
+            AtomicFile(File(context.filesDir, PENDING_PAIRING_FILE)).delete()
+            if (pending != null && pending.inboxKeyPath != _state.value.pairing.inboxKeyPath) {
+                val key = File(pending.inboxKeyPath)
+                if (key.parentFile == pendingKeyRoot) {
+                    key.delete()
+                    File("${key.path}.pub").delete()
+                }
+            }
+            _state.value = _state.value.copy(
+                pendingPairing = null,
+                pendingPublicKey = "",
+                pairingVerified = false,
+                pairingFeedback = "Pairing canceled. Remove the pending phone key in the Linux app.",
+            )
+        }
+    }
+
+    private fun workspaceStore(config: PairingConfig): WorkspaceStore {
+        val name = File(config.inboxKeyPath).name
+        require(name.matches(Regex("[a-f0-9-]{36}"))) { "Invalid workspace pairing identity" }
+        return WorkspaceStore(File(context.filesDir, "workspace-$name.json"))
+    }
+
+    private fun loadWorkspaceState(config: PairingConfig): WorkspaceState? =
+        if (config.isConfigured) runCatching { workspaceStore(config).load() }.getOrNull() else null
+
+    private fun verifyWorkspacePairing(
+        config: PairingConfig,
+        store: WorkspaceStore = workspaceStore(config),
+        expectedSsid: String? = config.officeSsid,
+    ) {
+        writeKnownHosts(config)
+        try {
+            validateCommonPrerequisites(config)?.let { error(it) }
+            val rsync = resolveNativeBinary("librsync.so", "rsync") ?: error("Missing rsync")
+            val ssh = resolveNativeBinary("libdbclient.so", "dbclient") ?: error("Missing dbclient")
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            val network = if (expectedSsid == null) {
+                checkNotNull(currentWifiNetwork(cm)) { WIFI_UNAVAILABLE }
+            } else {
+                val (matched, observed) = probeOfficeWifiNetwork(cm, expectedSsid)
+                checkNotNull(matched) { describeWifiBlock(observed, expectedSsid) }
+            }
+            withWorkspaceNetwork(cm, network) { lost ->
+                WorkspaceTransfer(config, ssh, rsync, sshHomeDir, lost, WorkspaceFilesystem.resolveRoot(config.syncFolder))
+                    .verify(store)
+            }
+        } finally {
+            writeKnownHosts(readPairing())
+        }
+    }
+
+    private fun <T> withWorkspaceNetwork(
+        cm: ConnectivityManager,
+        network: Network,
+        operation: (() -> Boolean) -> T,
+    ): T = synchronized(networkBindingLock) {
+        val lost = AtomicBoolean(false)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(disconnected: Network) {
+                if (disconnected == network) lost.set(true)
+            }
+        }
+        cm.registerNetworkCallback(
+            NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+            callback,
+        )
+        try {
+            check(cm.bindProcessToNetwork(network)) { "Could not bind to Wi-Fi" }
+            operation(lost::get)
+        } finally {
+            cm.bindProcessToNetwork(null)
+            cm.unregisterNetworkCallback(callback)
+        }
+    }
+
+    fun recoverWorkspace() = launchSync("workspace-recovery", null)
+
+    fun resolveWorkspaceReview(
+        review: WorkspaceReview, choice: WorkspaceChoice, side: WorkspaceSide, name: String? = null,
+    ) {
+        launchSync("review", Triple(review, choice, side to name))
+    }
+
+    private fun readManagedPublicKey(config: PairingConfig): String =
+        runCatching { File("${config.inboxKeyPath}.pub").readText().trim() }.getOrDefault("")
 
     private fun writeKnownHosts(config: PairingConfig) {
-        if (config.host.isBlank() || config.hostPubKey.isBlank()) return
-        val hostEntry = if (config.port == 22) {
-            config.host.trim()
-        } else {
-            "[${config.host.trim()}]:${config.port}"
+        if (config.host.isBlank() || config.hostPubKey.isBlank()) {
+            knownHostsFile.delete()
+            return
         }
+        // Dropbear matches only the hostname in its private known_hosts file.
+        val hostEntry = config.host.trim()
         val keyTokens = config.hostPubKey.trim().split(Regex("\\s+")).take(2)
-        if (keyTokens.size < 2) return
+        if (keyTokens.size < 2) {
+            knownHostsFile.delete()
+            return
+        }
         knownHostsFile.writeText("$hostEntry ${keyTokens[0]} ${keyTokens[1]}\n")
     }
 
@@ -291,220 +633,254 @@ class SyncRunner(private val context: Context) {
         }
     }
 
-    fun requestSync(trigger: String) {
-        if (!activeRun.compareAndSet(false, true)) {
+    // ── Sync session ────────────────────────────────────────────────────
+
+    fun requestSync(trigger: String) = launchSync(trigger, null)
+
+    private fun launchSync(
+        trigger: String,
+        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
+    ) {
+        if (!synchronized(fileLock) { activeRun.compareAndSet(false, true) }) {
             Log.i(TAG, "Sync already active; ignoring duplicate request ($trigger)")
             return
         }
         scope.launch {
             try {
-                executeInboxSync(trigger)
+                executeSyncSession(trigger, resolution)
             } finally {
                 activeRun.set(false)
             }
         }
     }
 
-    private fun executeInboxSync(trigger: String) {
-        val runId = UUID.randomUUID().toString().take(8)
-        val startedAt = System.currentTimeMillis()
+    private fun executeSyncSession(
+        trigger: String,
+        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
+    ) {
         val suppressed = !canPostNotifications()
         val pairing = readPairing()
-        synchronized(fileLock) {
-            writeKnownHosts(pairing)
-        }
+        synchronized(fileLock) { writeKnownHosts(pairing) }
 
-        val initialRecord = RunRecord(
-            runId = runId,
-            startedAtEpochMs = startedAt,
-            endedAtEpochMs = null,
-            direction = "INBOX",
-            outcome = null,
-            notificationSuppressed = suppressed,
-        )
-        upsertRunRecord(initialRecord)
         _state.value = _state.value.copy(
             isRunning = true,
             statusMessage = "Checking prerequisites ($trigger)...",
             notificationSuppressed = suppressed,
         )
 
-        val blockReason = validatePrerequisites(pairing)
-        if (blockReason != null) {
-            finishRun(
-                record = initialRecord.copy(
-                    endedAtEpochMs = System.currentTimeMillis(),
-                    outcome = SyncOutcome.BLOCKED,
-                    blockedReason = blockReason,
-                ),
-                statusMessage = "Blocked: $blockReason",
-            )
+        // Common prerequisites
+        val commonBlock = validateCommonPrerequisites(pairing)
+        if (commonBlock != null) {
+            handleSessionBlock(reason = commonBlock, suppressed = suppressed)
             return
         }
 
-        val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
-        val (wifiNetwork, observedSsid) = probeOfficeWifiNetwork(connectivityManager, pairing.officeSsid)
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val wifiNetwork = currentWifiNetwork(cm)
         if (wifiNetwork == null) {
-            val reason = describeWifiBlock(observedSsid, pairing.officeSsid)
-            finishRun(
-                record = initialRecord.copy(
-                    endedAtEpochMs = System.currentTimeMillis(),
-                    outcome = SyncOutcome.BLOCKED,
-                    blockedReason = reason,
-                ),
-                statusMessage = "Blocked: $reason",
-            )
+            handleSessionBlock(reason = WIFI_UNAVAILABLE, suppressed = suppressed)
             return
         }
 
+        // Resolve native binaries
         val rsyncBin = resolveNativeBinary("librsync.so", "rsync")
         val dbclientBin = resolveNativeBinary("libdbclient.so", "dbclient")
         if (rsyncBin == null || dbclientBin == null) {
-            finishRun(
-                record = initialRecord.copy(
-                    endedAtEpochMs = System.currentTimeMillis(),
-                    outcome = SyncOutcome.FAILED,
-                    blockedReason = "Missing native rsync or dbclient binary",
-                ),
-                statusMessage = "Failed: Missing native binaries",
-            )
+            handleSessionBlock(reason = "Missing native rsync or dbclient binary", suppressed = suppressed)
             return
         }
 
-        val wifiLost = AtomicBoolean(false)
-        var processRef: Process? = null
-        val networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLost(network: Network) {
-                if (network == wifiNetwork) {
-                    wifiLost.set(true)
-                    processRef?.let(::terminateProcessTree)
-                }
-            }
-        }
-
-        try {
-            connectivityManager.bindProcessToNetwork(wifiNetwork)
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            connectivityManager.registerNetworkCallback(request, networkCallback)
-
-            val dateStamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(startedAt))
-            val sshCmd = "${dbclientBin.absolutePath} -i ${pairing.inboxKeyPath} -p ${pairing.port}"
-            val cmd = listOf(
-                rsyncBin.absolutePath,
-                "-rt",
-                "--checksum",
-                "--info=progress2",
-                "--partial-dir=/Partials",
-                "--backup",
-                "--backup-dir=/DatedTrash/$dateStamp-$runId",
-                "--exclude=Partials/",
-                "--exclude=DatedTrash/",
-                "-e",
-                sshCmd,
-                "${INBOX_DIR.absolutePath}/",
-                "${pairing.inboxUser}@${pairing.host}:Inbox/",
-            )
-
-            _state.value = _state.value.copy(statusMessage = "Syncing Inbox...")
-            val pb = ProcessBuilder(cmd).apply {
-                environment()["HOME"] = sshHomeDir.absolutePath
-            }
-            val process = pb.start()
-            processRef = process
-
-            val lastOutputMs = AtomicLong(System.currentTimeMillis())
-            val outputTail = StringBuilder()
-
-            val stdoutThread = Thread {
-                process.inputStream.bufferedReader().forEachLine { line ->
-                    lastOutputMs.set(System.currentTimeMillis())
-                    synchronized(outputTail) {
-                        if (outputTail.length > 2000) outputTail.delete(0, 1000)
-                        outputTail.appendLine(line)
-                    }
-                }
-            }.apply { start() }
-
-            val stderrThread = Thread {
-                process.errorStream.bufferedReader().forEachLine { line ->
-                    lastOutputMs.set(System.currentTimeMillis())
-                    synchronized(outputTail) {
-                        if (outputTail.length > 2000) outputTail.delete(0, 1000)
-                        outputTail.appendLine(line)
-                    }
-                }
-            }.apply { start() }
-
-            var timedOutReason: String? = null
-            val transferStartMs = System.currentTimeMillis()
-            while (process.isAlive) {
-                if (wifiLost.get()) {
-                    timedOutReason = "Office Wi-Fi lost during transfer"
-                    terminateProcessTree(process)
-                    break
-                }
-                val now = System.currentTimeMillis()
-                val idleMs = now - lastOutputMs.get()
-                if (now - transferStartMs > CONNECT_DEADLINE_MS && idleMs > IDLE_DEADLINE_MS) {
-                    timedOutReason = "Transfer idle deadline exceeded"
-                    terminateProcessTree(process)
-                    break
-                }
-                process.waitFor(250, TimeUnit.MILLISECONDS)
-            }
-
-            stdoutThread.join(1000)
-            stderrThread.join(1000)
-
-            val exitCode = if (process.isAlive) -1 else process.exitValue()
-            val (outcome, message) = when {
-                wifiLost.get() -> SyncOutcome.INTERRUPTED to "Interrupted: Office Wi-Fi lost"
-                timedOutReason != null -> SyncOutcome.INTERRUPTED to "Interrupted: $timedOutReason"
-                exitCode == 0 -> SyncOutcome.COMPLETE to "Inbox sync complete"
-                else -> SyncOutcome.FAILED to "Failed (exit $exitCode)"
-            }
-
-            finishRun(
-                record = initialRecord.copy(
-                    endedAtEpochMs = System.currentTimeMillis(),
-                    outcome = outcome,
-                    exitCode = exitCode,
-                    blockedReason = timedOutReason ?: if (outcome == SyncOutcome.FAILED) outputTail.toString().takeLast(240) else null,
-                ),
-                statusMessage = message,
-            )
-        } catch (t: Throwable) {
-            Log.e(TAG, "Inbox sync error", t)
-            finishRun(
-                record = initialRecord.copy(
-                    endedAtEpochMs = System.currentTimeMillis(),
-                    outcome = SyncOutcome.FAILED,
-                    blockedReason = t.message ?: t.javaClass.simpleName,
-                ),
-                statusMessage = "Failed: ${t.message ?: t.javaClass.simpleName}",
-            )
-        } finally {
-            runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
-            connectivityManager.bindProcessToNetwork(null)
-        }
+        executeWorkspaceSession(pairing, wifiNetwork, cm, suppressed, rsyncBin, dbclientBin, resolution, trigger == "workspace-recovery")
     }
 
-    private fun finishRun(record: RunRecord, statusMessage: String) {
-        val updatedLog = upsertRunRecord(record)
+    private fun executeWorkspaceSession(
+        pairing: PairingConfig,
+        network: Network,
+        cm: ConnectivityManager,
+        suppressed: Boolean,
+        rsync: File,
+        ssh: File,
+        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
+        recoverInterrupted: Boolean,
+    ) {
+        val now = System.currentTimeMillis()
+        val record = RunRecord(UUID.randomUUID().toString(), now, null, "WORKSPACE", null,
+            notificationSuppressed = suppressed)
+        upsertRunRecord(record)
+        var activePairing = pairing
+        var result = runCatching {
+            withWorkspaceNetwork(cm, network) { lost ->
+                val transfer = WorkspaceTransfer(activePairing, ssh, rsync, sshHomeDir, lost, WorkspaceFilesystem.resolveRoot(activePairing.syncFolder))
+                val store = workspaceStore(activePairing)
+                if (recoverInterrupted) transfer.recoverAndStop(store) else transfer.run(store, resolution)
+            }
+        }
+        if (result.isFailure && isConnectionFailure(result.exceptionOrNull())) {
+            val discoveredIp = runCatching {
+                withWorkspaceNetwork(cm, network) {
+                    LanDiscovery.discoverByHostKey(
+                        cm, network, ssh, activePairing.port, activePairing.hostPubKey, context.cacheDir,
+                    )
+                }
+            }.getOrNull()
+            if (discoveredIp != null && discoveredIp != activePairing.host) {
+                val updatedPairing = activePairing.copy(host = discoveredIp)
+                synchronized(fileLock) {
+                    writePairing(PAIRING_FILE, updatedPairing)
+                    writeKnownHosts(updatedPairing)
+                }
+                activePairing = updatedPairing
+                _state.value = _state.value.copy(
+                    pairing = updatedPairing,
+                    statusMessage = "Workstation IP updated to $discoveredIp, retrying…",
+                )
+                result = runCatching {
+                    withWorkspaceNetwork(cm, network) { lost ->
+                        val transfer = WorkspaceTransfer(activePairing, ssh, rsync, sshHomeDir, lost, WorkspaceFilesystem.resolveRoot(activePairing.syncFolder))
+                        val store = workspaceStore(activePairing)
+                        if (recoverInterrupted) transfer.recoverAndStop(store) else transfer.run(store, resolution)
+                    }
+                }
+            }
+        }
+        val workspaceState = result.getOrNull() ?: loadWorkspaceState(activePairing)
+        val reviews = workspaceState?.reviews.orEmpty()
+        val error = result.exceptionOrNull()?.message
+        val status = when {
+            result.isFailure -> error ?: "Workspace sync needs attention"
+            reviews.isNotEmpty() -> "${reviews.size} items need review"
+            recoverInterrupted -> "Stopped retrying the interrupted transfer"
+            else -> "Shared folder is synced"
+        }
+        val log = upsertRunRecord(record.copy(
+            endedAtEpochMs = System.currentTimeMillis(),
+            outcome = if (result.isFailure) SyncOutcome.FAILED
+                else if (reviews.isEmpty()) SyncOutcome.COMPLETE else SyncOutcome.PARTIAL,
+            blockedReason = error,
+        ))
+        _state.value = _state.value.copy(
+            isRunning = false, statusMessage = status, workspaceReviews = reviews, runLog = log,
+            workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
+        )
+        if (!suppressed) postNotification(status)
+    }
+
+    private fun isConnectionFailure(error: Throwable?): Boolean {
+        val msg = error?.message?.lowercase() ?: return false
+        return "connect failed" in msg ||
+            "connection refused" in msg ||
+            "timed out" in msg ||
+            "no route to host" in msg ||
+            "unreachable" in msg ||
+            "workspace transport failed" in msg
+    }
+
+    private fun handleSessionBlock(reason: String, suppressed: Boolean) {
+        recordBlockedRun("WORKSPACE", reason, suppressed)
+        val msg = "Blocked: $reason"
         _state.value = _state.value.copy(
             isRunning = false,
-            statusMessage = statusMessage,
-            runLog = updatedLog,
-            notificationSuppressed = record.notificationSuppressed,
+            statusMessage = msg,
+            runLog = readRunLog(),
         )
-        if (!record.notificationSuppressed) {
-            postNotification(statusMessage)
+        if (!suppressed) postNotification(msg)
+    }
+
+    private fun recordBlockedRun(direction: String, reason: String, suppressed: Boolean) {
+        val now = System.currentTimeMillis()
+        upsertRunRecord(
+            RunRecord(
+                runId = UUID.randomUUID().toString().take(8),
+                startedAtEpochMs = now,
+                endedAtEpochMs = now,
+                direction = direction,
+                outcome = SyncOutcome.BLOCKED,
+                blockedReason = reason,
+                notificationSuppressed = suppressed,
+            ),
+        )
+    }
+
+    // ── Process management ──────────────────────────────────────────────
+
+    private fun drainAndWait(
+        process: Process,
+        wifiLost: AtomicBoolean,
+        transferStartMs: Long,
+    ): ProcessResult {
+        val lastOutputMs = AtomicLong(System.currentTimeMillis())
+        val outputTail = StringBuilder()
+
+        val stdoutThread = startStreamDrainThread(process.inputStream, lastOutputMs, outputTail)
+        val stderrThread = startStreamDrainThread(process.errorStream, lastOutputMs, outputTail)
+
+        var timedOutReason: String? = null
+        while (process.isAlive) {
+            if (wifiLost.get()) {
+                timedOutReason = "Wi-Fi lost during transfer"
+                terminateProcessTree(process)
+                break
+            }
+            val now = System.currentTimeMillis()
+            val idleMs = now - lastOutputMs.get()
+            if (now - transferStartMs > CONNECT_DEADLINE_MS && idleMs > IDLE_DEADLINE_MS) {
+                timedOutReason = "Transfer idle deadline exceeded"
+                terminateProcessTree(process)
+                break
+            }
+            process.waitFor(250, TimeUnit.MILLISECONDS)
+        }
+        if (wifiLost.get() && timedOutReason == null) {
+            timedOutReason = "Wi-Fi lost during transfer"
+        }
+
+        stdoutThread.join(1000)
+        stderrThread.join(1000)
+
+        val exitCode = if (process.isAlive) -1 else process.exitValue()
+        return ProcessResult(exitCode, timedOutReason, outputTail.toString())
+    }
+
+    private fun startStreamDrainThread(
+        stream: java.io.InputStream,
+        lastOutputMs: AtomicLong,
+        outputTail: StringBuilder,
+    ): Thread = Thread {
+        runCatching {
+            stream.bufferedReader().forEachLine { line ->
+                lastOutputMs.set(System.currentTimeMillis())
+                synchronized(outputTail) {
+                    if (outputTail.length > 2000) outputTail.delete(0, 1000)
+                    outputTail.appendLine(line)
+                }
+            }
+        }
+    }.apply { start() }
+
+    private fun terminateProcessTree(process: Process) {
+        runCatching {
+            val pid = runCatching {
+                val field = process.javaClass.getDeclaredField("pid")
+                field.isAccessible = true
+                field.getInt(process)
+            }.getOrNull()
+            // Kill child processes (e.g. dbclient) immediately so network traffic stops.
+            if (pid != null && pid > 0) {
+                runCatching {
+                    ProcessBuilder("pkill", "-KILL", "-P", pid.toString()).start().waitFor(500, TimeUnit.MILLISECONDS)
+                }
+            }
+            // Send SIGTERM to rsync first so it can flush in-progress data to --partial-dir.
+            process.destroy()
+            if (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly()
+            }
         }
     }
 
-    private fun validatePrerequisites(pairing: PairingConfig): String? {
+    // ── Prerequisite validation ─────────────────────────────────────────
+
+    private fun validateCommonPrerequisites(pairing: PairingConfig): String? {
         if (!pairing.isConfigured) return "Pairing not configured"
         if (!Environment.isExternalStorageManager()) return "All-files storage permission missing"
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
@@ -512,11 +888,6 @@ class SyncRunner(private val context: Context) {
         }
         val locationManager = context.getSystemService(LocationManager::class.java)
         if (!locationManager.isLocationEnabled) return "System Location Services disabled"
-
-        val inbox = INBOX_DIR
-        if (!inbox.exists()) inbox.mkdirs()
-        if (!inbox.isDirectory || !inbox.canRead()) return "Inbox folder unreadable (${inbox.absolutePath})"
-
         val statFs = StatFs(Environment.getExternalStorageDirectory().absolutePath)
         if (statFs.availableBytes < MIN_FREE_BYTES) {
             return "Insufficient local storage (< 50 MiB free)"
@@ -524,10 +895,91 @@ class SyncRunner(private val context: Context) {
         if (!knownHostsFile.exists() || knownHostsFile.readText().isBlank()) {
             return "Workstation SSH host key not pinned"
         }
-        if (!File(pairing.inboxKeyPath).exists()) {
-            return "Client SSH key missing"
-        }
         return null
+    }
+
+    // ── Wi-Fi probing ───────────────────────────────────────────────────
+
+    suspend fun readCurrentWifiSsid(): String? = withContext(Dispatchers.IO) {
+        if (!canReadWifiSsid()) return@withContext null
+        try {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            val defaultNetwork = cm.activeNetwork
+            val networks = directWifiNetworks(cm)
+            val selected = selectWifiNetwork(defaultNetwork, networks) ?: return@withContext null
+
+            var usedLegacyInfo = false
+            val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                awaitWifiSsid(cm, selected)
+            } else {
+                val capabilities = cm.getNetworkCapabilities(selected)
+                val networkSsid = extractSsid(capabilities?.transportInfo as? WifiInfo)
+                networkSsid ?: if (networks.singleOrNull() == selected) {
+                    usedLegacyInfo = true
+                    readLegacyWifiSsid()
+                } else {
+                    null
+                }
+            } ?: return@withContext null
+
+            val currentDefault = cm.activeNetwork
+            val currentNetworks = directWifiNetworks(cm)
+            if (selectWifiNetwork(currentDefault, currentNetworks) != selected) return@withContext null
+            if (usedLegacyInfo && currentNetworks.singleOrNull() != selected) return@withContext null
+            ssid.takeIf { canReadWifiSsid() }
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    private fun canReadWifiSsid(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED &&
+            context.getSystemService(LocationManager::class.java).isLocationEnabled
+
+    @Suppress("DEPRECATION")
+    private fun directWifiNetworks(cm: ConnectivityManager): List<Network> =
+        cm.allNetworks.filter { network ->
+            val capabilities = cm.getNetworkCapabilities(network) ?: return@filter false
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+
+    private fun selectWifiNetwork(defaultNetwork: Network?, networks: List<Network>): Network? =
+        if (defaultNetwork in networks) defaultNetwork else networks.singleOrNull()
+
+    private fun currentWifiNetwork(cm: ConnectivityManager): Network? =
+        selectWifiNetwork(cm.activeNetwork, directWifiNetworks(cm))
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private suspend fun awaitWifiSsid(cm: ConnectivityManager, selected: Network): String? {
+        val result = CompletableDeferred<String?>()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (network != selected) return
+                val ssid = extractSsid(capabilities.transportInfo as? WifiInfo) ?: return
+                result.complete(ssid)
+            }
+
+            override fun onLost(network: Network) {
+                if (network == selected) result.complete(null)
+            }
+        }
+
+        try {
+            cm.registerNetworkCallback(request, callback)
+        } catch (_: RuntimeException) {
+            return null
+        }
+        return try {
+            withTimeoutOrNull(WIFI_SSID_TIMEOUT_MS) { result.await() }
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+        }
     }
 
     /**
@@ -583,7 +1035,7 @@ class SyncRunner(private val context: Context) {
 
         try {
             cm.registerNetworkCallback(request, callback)
-            latch.await(1500, TimeUnit.MILLISECONDS)
+            latch.await(WIFI_SSID_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } finally {
             runCatching { cm.unregisterNetworkCallback(callback) }
         }
@@ -595,13 +1047,15 @@ class SyncRunner(private val context: Context) {
 
     private fun describeWifiBlock(observedSsid: String?, expectedSsid: String): String {
         return when (observedSsid) {
-            null -> "Office Wi-Fi unavailable or SSID hidden"
-            else -> "Not on office Wi-Fi (connected: $observedSsid, expected: $expectedSsid)"
+            null -> "Wi-Fi unavailable or SSID hidden"
+            else -> "Connected to $observedSsid. Join $expectedSsid and try again."
         }
     }
 
-    private fun readSsid(caps: NetworkCapabilities): String? {
-        extractSsid(caps.transportInfo as? WifiInfo)?.let { return it }
+    private fun readSsid(caps: NetworkCapabilities): String? =
+        extractSsid(caps.transportInfo as? WifiInfo) ?: readLegacyWifiSsid()
+
+    private fun readLegacyWifiSsid(): String? {
         @Suppress("DEPRECATION")
         val legacyInfo = context.applicationContext
             .getSystemService(WifiManager::class.java)
@@ -615,27 +1069,15 @@ class SyncRunner(private val context: Context) {
         return normalized.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
     }
 
-    private fun terminateProcessTree(process: Process) {
-        runCatching {
-            val pid = runCatching {
-                val field = process.javaClass.getDeclaredField("pid")
-                field.isAccessible = true
-                field.getInt(process)
-            }.getOrNull()
-            if (pid != null && pid > 0) {
-                runCatching {
-                    ProcessBuilder("pkill", "-KILL", "-P", pid.toString()).start().waitFor(500, TimeUnit.MILLISECONDS)
-                }
-            }
-            process.destroyForcibly()
-        }
-    }
+    // ── Binary resolution ───────────────────────────────────────────────
 
     private fun resolveNativeBinary(vararg names: String): File? {
         val dir = File(context.applicationInfo.nativeLibraryDir)
         return names.map { File(dir, it) }.firstOrNull { it.exists() && it.canExecute() }
             ?: names.map { File(dir, it) }.firstOrNull { it.exists() }
     }
+
+    // ── Notifications ───────────────────────────────────────────────────
 
     private fun canPostNotifications(): Boolean {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -661,31 +1103,35 @@ class SyncRunner(private val context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("pp_sync")
+            .setContentTitle(context.getString(R.string.app_name))
             .setContentText(message)
             .setAutoCancel(true)
             .build()
         nm.notify(NOTIFICATION_ID, notification)
     }
 
-    private fun readPairing(): PairingConfig {
-        val file = File(context.filesDir, PAIRING_FILE)
-        if (!file.exists()) return PairingConfig(inboxKeyPath = inboxKeyFile.absolutePath)
-        return runCatching {
-            val json = JSONObject(file.readText())
-            PairingConfig(
-                officeSsid = json.optString("officeSsid", ""),
-                host = json.optString("host", ""),
-                port = json.optInt("port", 22),
-                inboxUser = json.optString("inboxUser", "pp-sync"),
-                inboxKeyPath = json.optString("inboxKeyPath", inboxKeyFile.absolutePath),
-                hostPubKey = json.optString("hostPubKey", ""),
-                outboxUser = json.optString("outboxUser").takeIf { !json.isNull("outboxUser") && it.isNotBlank() },
-                outboxKeyPath = json.optString("outboxKeyPath").takeIf { !json.isNull("outboxKeyPath") && it.isNotBlank() },
-                outboxEnabled = json.optBoolean("outboxEnabled", false),
-            )
-        }.getOrDefault(PairingConfig(inboxKeyPath = inboxKeyFile.absolutePath))
-    }
+    // ── Persistence ─────────────────────────────────────────────────────
+
+    private fun readPairing(): PairingConfig =
+        readPairingRecord(PAIRING_FILE) ?: PairingConfig()
+
+    private fun readPendingPairing(): PairingConfig? =
+        readPairingRecord(PENDING_PAIRING_FILE)
+
+    private fun readPairingRecord(name: String): PairingConfig? = runCatching {
+        val json = JSONObject(AtomicFile(File(context.filesDir, name)).readFully().decodeToString())
+        val version = json.optInt("version", 3)
+        require(version == 3)
+        PairingConfig(
+            officeSsid = json.optString("officeSsid"),
+            host = json.optString("host"),
+            port = json.optInt("port", 22),
+            inboxUser = json.optString("inboxUser", "pp-sync"),
+            inboxKeyPath = json.optString("inboxKeyPath"),
+            hostPubKey = json.optString("hostPubKey"),
+            syncFolder = json.optString("syncFolder").takeIf { !json.isNull("syncFolder") && it.isNotBlank() } ?: "",
+        )
+    }.getOrNull()
 
     private fun readRunLog(): RunLogState {
         val file = File(context.filesDir, RUN_LOG_FILE)
@@ -703,7 +1149,7 @@ class SyncRunner(private val context: Context) {
                             runId = item.getString("runId"),
                             startedAtEpochMs = item.getLong("startedAtEpochMs"),
                             endedAtEpochMs = if (item.isNull("endedAtEpochMs")) null else item.getLong("endedAtEpochMs"),
-                            direction = item.optString("direction", "INBOX"),
+                            direction = item.optString("direction", "WORKSPACE"),
                             outcome = outcome,
                             exitCode = if (item.isNull("exitCode")) null else item.getInt("exitCode"),
                             blockedReason = item.optString("blockedReason").takeIf { !item.isNull("blockedReason") && it.isNotBlank() },
@@ -712,11 +1158,7 @@ class SyncRunner(private val context: Context) {
                     )
                 }
             }
-            RunLogState(
-                lastSuccessInboxEpochMs = if (json.isNull("lastSuccessInboxEpochMs")) null else json.getLong("lastSuccessInboxEpochMs"),
-                lastSuccessOutboxEpochMs = if (json.isNull("lastSuccessOutboxEpochMs")) null else json.getLong("lastSuccessOutboxEpochMs"),
-                runs = runs,
-            )
+            RunLogState(runs = runs.take(MAX_RUN_RECORDS))
         }.getOrDefault(RunLogState())
     }
 
@@ -724,15 +1166,7 @@ class SyncRunner(private val context: Context) {
         val current = readRunLog()
         val filtered = current.runs.filterNot { it.runId == record.runId }
         val updatedRuns = (listOf(record) + filtered).take(MAX_RUN_RECORDS)
-        val lastInbox = if (record.direction == "INBOX" && record.outcome == SyncOutcome.COMPLETE) {
-            record.endedAtEpochMs ?: System.currentTimeMillis()
-        } else {
-            current.lastSuccessInboxEpochMs
-        }
-        val updated = current.copy(
-            lastSuccessInboxEpochMs = lastInbox,
-            runs = updatedRuns,
-        )
+        val updated = current.copy(runs = updatedRuns)
         writeRunLog(updated)
         updated
     }
@@ -754,8 +1188,6 @@ class SyncRunner(private val context: Context) {
             )
         }
         val json = JSONObject().apply {
-            put("lastSuccessInboxEpochMs", state.lastSuccessInboxEpochMs ?: JSONObject.NULL)
-            put("lastSuccessOutboxEpochMs", state.lastSuccessOutboxEpochMs ?: JSONObject.NULL)
             put("runs", arr)
         }
         File(context.filesDir, RUN_LOG_FILE).writeText(json.toString(2))
