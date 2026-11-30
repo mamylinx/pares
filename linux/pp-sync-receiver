@@ -6,7 +6,7 @@ import os
 import re
 import sys
 
-from pairing import CONFIG, read_private_text
+from local_storage import CONFIG, read_private_text
 
 
 def serve(fingerprint):

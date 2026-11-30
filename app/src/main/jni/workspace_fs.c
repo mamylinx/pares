@@ -5,7 +5,7 @@
 #include <unistd.h>
 
 JNIEXPORT jint JNICALL
-Java_com_ppsync_app_WorkspaceFilesystem_renameNoReplace(
+Java_com_pares_app_workspace_WorkspaceFilesystem_renameNoReplace(
     JNIEnv *env, jobject self, jbyteArray source, jbyteArray destination
 ) {
     (void)self;

@@ -1,9 +1,9 @@
-package com.ppsync.app
+package com.pares.app.workspace
 
 import android.util.AtomicFile
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 
 internal data class WorkspaceStep(
     val id: String,

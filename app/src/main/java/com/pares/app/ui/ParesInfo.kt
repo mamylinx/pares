@@ -1,4 +1,4 @@
-package com.ppsync.app
+package com.pares.app.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement

@@ -1,4 +1,4 @@
-package com.ppsync.app
+package com.pares.app.sync
 
 import android.net.ConnectivityManager
 import android.net.Network

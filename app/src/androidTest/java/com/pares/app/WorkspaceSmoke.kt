@@ -1,8 +1,15 @@
-package com.ppsync.app
+package com.pares.app
 
 import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
+import com.pares.app.model.PairingConfig
+import com.pares.app.workspace.WorkspaceChoice
+import com.pares.app.workspace.WorkspaceFilesystem
+import com.pares.app.workspace.WorkspaceSide
+import com.pares.app.workspace.WorkspaceStep
+import com.pares.app.workspace.WorkspaceStore
+import com.pares.app.workspace.WorkspaceTransfer
 import java.io.File
 import java.nio.file.Files
 

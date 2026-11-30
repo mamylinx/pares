@@ -18,5 +18,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "pp_sync"
+rootProject.name = "pares"
 include(":app")

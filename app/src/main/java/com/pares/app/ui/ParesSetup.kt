@@ -1,4 +1,4 @@
-package com.ppsync.app
+package com.pares.app.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.pares.app.model.PairingConfig
+import com.pares.app.workspace.WorkspaceFilesystem
 
 internal enum class SetupSection {
     Heading, Pairing, Network, Workstation, Folder, Security,

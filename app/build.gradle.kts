@@ -53,7 +53,7 @@ abstract class GenerateLibraryLicenses : DefaultTask() {
 }
 
 android {
-    namespace = "com.ppsync.app"
+    namespace = "com.pares.app"
     compileSdk = 35
     ndkVersion = "29.0.13846066"
 
@@ -64,12 +64,12 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.ppsync.app"
+        applicationId = "com.pares.app"
         minSdk = 30
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-        testInstrumentationRunner = "com.ppsync.app.WorkspaceSmoke"
+        testInstrumentationRunner = "com.pares.app.WorkspaceSmoke"
     }
 
     signingConfigs {
@@ -123,6 +123,7 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

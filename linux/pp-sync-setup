@@ -8,17 +8,9 @@ import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from pairing import (
-    CONFIG,
-    atomic_write,
-    detect_ssh_port,
-    directory,
-    install_key,
-    managed_entries,
-    read_private_text,
-    remove_key,
-    ssh_status,
-)
+from local_storage import CONFIG, atomic_write, directory, read_private_text
+from pairing import install_key, managed_entries, remove_key
+from ssh_status import detect_ssh_port, ssh_status
 
 
 class Setup:

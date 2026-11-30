@@ -1,8 +1,8 @@
-package com.ppsync.app
+package com.pares.app.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -114,7 +114,7 @@ private val typography = Typography().run {
 }
 
 @Composable
-internal fun PpSyncTheme(content: @Composable () -> Unit) {
+internal fun ParesTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     CompositionLocalProvider(LocalSyncPalette provides if (dark) darkSyncPalette else lightSyncPalette) {
         MaterialTheme(

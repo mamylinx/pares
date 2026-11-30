@@ -10,8 +10,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pairing import detect_ssh_port, directory, read_private_text
-from workspace_receiver import Workspace, copy_snapshot, inventory, publication, rename_new, serve, state_path
+from local_storage import directory, read_private_text
+from ssh_status import detect_ssh_port
+from workspace_filesystem import copy_snapshot, inventory, publication, rename_new, state_path
+from workspace_operations import Workspace
+from workspace_receiver import serve
 
 
 def identity(value):
@@ -165,17 +168,17 @@ class WorkspaceReceiverTest(unittest.TestCase):
         empty_dir = Path(self.temp.name) / "missing_d"
 
         fake_proc = type("Proc", (), {"returncode": 0, "stdout": "active\n[::]:45 (Stream)\n"})()
-        with patch("pairing.subprocess.run", return_value=fake_proc):
+        with patch("ssh_status.subprocess.run", return_value=fake_proc):
             self.assertEqual(detect_ssh_port(empty_cfg, empty_dir), 45)
 
         inactive_proc = type("Proc", (), {"returncode": 0, "stdout": "inactive\n"})()
         cfg = Path(self.temp.name) / "sshd_config"
         cfg.write_text("# Port 9999\nMatch User alice\nPort 3333\n", encoding="utf-8")
-        with patch("pairing.subprocess.run", return_value=inactive_proc):
+        with patch("ssh_status.subprocess.run", return_value=inactive_proc):
             self.assertEqual(detect_ssh_port(cfg, empty_dir), 22)
 
         cfg.write_text("# comment\nPort 2222\nMatch User alice\nPort 3333\n", encoding="utf-8")
-        with patch("pairing.subprocess.run", return_value=inactive_proc):
+        with patch("ssh_status.subprocess.run", return_value=inactive_proc):
             self.assertEqual(detect_ssh_port(cfg, empty_dir), 2222)
 
 

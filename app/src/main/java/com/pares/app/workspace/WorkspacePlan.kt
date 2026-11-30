@@ -1,4 +1,4 @@
-package com.ppsync.app
+package com.pares.app.workspace
 
 import java.text.Normalizer
 import java.util.Locale
