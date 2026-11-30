@@ -4,62 +4,74 @@
 
 <h1 align="center">Pares</h1>
 
-<p align="center"><strong>Sync one folder between an Android phone and a Linux workstation over Wi-Fi.</strong></p>
+<p align="center"><strong>Private, two-way folder sync for Android and Linux.</strong></p>
 
-Copying a document to your phone is easy. Once you edit it there, you have to remember which copy is current and move it back. Pares gives the two devices a shared workspace. Save a file on either device and run a sync to bring the other copy up to date. Files travel directly between the phone and workstation over SSH, so there’s no cloud account or hosted storage to set up.
+Edit a file on your phone, tap **Sync now**, and open the updated copy on Linux. Edits you make on Linux sync back the same way.
 
-Pares remembers the last version both devices shared. It copies new files and one-sided edits automatically, and asks you to choose when both copies have changed. The phone verifies the workstation’s SSH host key, and the phone’s own key can only run the Pares receiver for the selected Linux folder.
+Choose one folder on each device. Your files travel directly between them over Wi-Fi using SSH and stay on your own devices.
 
 ## Get started
 
-You’ll need an Android 11 or newer phone and a Linux workstation with Python 3, Tkinter, OpenSSH Server, and rsync. The workstation’s SSH port must be reachable from the phone’s Wi-Fi network.
+You’ll need an Android 11 or newer phone and a Linux computer that the phone can reach over Wi-Fi.
 
-### Build and install the Android app
+[Build and install the Android app](#build-the-android-app) if you need an APK.
 
-Install JDK 21, Android SDK Platform 35, Android NDK `29.0.13846066`, and Android SDK Platform-Tools. Enable USB debugging on the phone, plug it in, and run these commands from the repository root.
+### Install on Linux
+
+Download the package for your distribution from [GitHub Releases](https://github.com/mamylinx/pares/releases). Open a terminal in the folder where you saved it and use the filename you downloaded.
+
+**Debian or Ubuntu**
+
+```bash
+sudo apt install ./pares_0.1.0_all.deb
+```
+
+**Fedora**
+
+```bash
+sudo dnf install ./pares-0.1.0-1.noarch.rpm
+```
+
+After installing, open **Pares Setup** from your application menu.
+
+### Connect your phone and computer
+
+1. **On Linux**, choose the folder you want to sync. Click **Check SSH**. If Pares offers **Install OpenSSH** or **Start SSH**, follow the prompt.
+2. **On Android**, open **Setup**, allow storage and location access, and choose a folder. The default is `Documents/pares`. Tap **Generate shared-folder key**.
+3. **On Linux**, paste the phone’s public key into Pares Setup and click **Install phone key**. Then click **Copy SSH host key** to copy the computer’s public key.
+4. **On Android**, paste the computer’s key into **Host public key** and enter your Linux username and SSH port. Fill in **Host or IP** if it’s empty. If you run a custom SSH service, use that service’s public host key.
+5. Tap **Verify shared folder**, then **Activate pairing**. You can close Pares Setup on Linux. Open the Android app or tap **Sync now** to sync.
+
+## What happens to your files
+
+- **New files and one-sided edits** copy to the other device when you sync.
+- **Two different edits** go into **Needs review**. Choose a version, rename one to keep both, or skip the file and let the rest of the folder sync.
+- **A file deleted on one device** comes back from the other device. To remove it, delete it from both folders before the next sync.
+- **An interrupted transfer** resumes when you tap **Sync now**. If Pares already moved a file out of the way, **Stop retrying interrupted transfer** can put it back when its original location is empty.
+
+When Pares replaces a file, it saves the previous version in a hidden recovery directory beside the sync folder. Look for `.pares-workspace/<pairing>/recovery/` on Android or `.pares-<key-fingerprint>/recovery/` on Linux. The JSON file beside each recovery copy gives its original path.
+
+## Build the Android app
+
+Install JDK 21, Android SDK Platform 35, Android NDK `29.0.13846066`, and Android SDK Platform-Tools. Enable USB debugging on your phone, plug it in, and run these commands from the repository root.
 
 ```bash
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-For a release build signed with your own key, create a local `key.properties` file with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`. Git ignores this file.
+To sign a release with your own key, set `storeFile`, `storePassword`, `keyAlias`, and `keyPassword` in the local `key.properties` file. Git ignores this file.
 
-### Pair the folders
+## Contribute
 
-On the workstation, run Pares Setup as your regular Linux user.
-
-```bash
-./linux/pares-setup
-```
-
-1. Select the Linux folder and click **Check SSH**. Use **Install OpenSSH** or **Start SSH** if offered. The system handles administrator authorization.
-2. In the Android app, open **Setup**, grant the requested storage and location permissions, and choose a folder. The default is `Documents/pares`. Tap **Generate shared-folder key**.
-3. Copy the phone’s public key into Pares Setup on Linux and click **Install phone key**. Keep the Linux checkout at the same path while the key is installed. The key’s SSH command points to the receiver in that checkout.
-4. In Android **Setup**, enter the Linux username and SSH port. Use **Copy SSH host key** on the workstation to get its default Ed25519 public host key, then paste it into **Host public key** on Android. If you use a custom SSH service, get the public host key for that service. Enter **Host or IP** if Pares leaves it blank.
-5. On Wi-Fi that can reach the workstation, tap **Verify shared folder**, then **Activate pairing**. You can close the Linux setup window after pairing.
-
-## What happens when you sync
-
-| What changed | What Pares does |
-| --- | --- |
-| You added a file or edited it on one device | Copies it to the other device. |
-| You edited the same file on both devices | Offers to use either version, rename one to keep both, or skip the file. Other files continue syncing. |
-| You deleted a file on one device | Restores it from the surviving copy. To remove a synced file, delete it from both folders before the next sync. |
-| A replacement was interrupted | **Sync now** resumes the saved operation. **Stop retrying interrupted transfer** restores the displaced copy if its original path is still empty. |
-
-Once paired, open Pares to start a sync or tap **Sync now**. To find a version displaced by an overwrite, look in the hidden recovery directory beside the selected folder. On Android it’s `.pares-workspace/<pairing>/recovery/`. On Linux it’s `.pares-<key-fingerprint>/recovery/`. Each recovery entry has a JSON file with its original relative path. Recovery copies stay there until you remove them.
-
-## Contributing
-
-The Android app lives in [`app/`](app/). The Linux setup app, receiver, and tests live in [`linux/`](linux/). Run the receiver tests from the repository root.
+The Android app is in [`app/`](app/). The Linux setup app, receiver, and packaging scripts are in [`linux/`](linux/). Run the receiver tests from the repository root.
 
 ```bash
 python3 -m unittest discover -s linux/tests
 ```
 
-To check a pairing end to end, create a different test file in each folder and sync. Both files should appear on both devices. Then edit the same file on both devices and confirm that Pares asks which version to keep.
+To try a sync, create a different test file on each device and check that both files appear in both folders. Then edit the same file on both devices and check that Pares asks you to choose a version.
 
 ## License
 
-Pares uses the [MIT License](LICENSE). The Android app lists bundled third-party licenses under **Info → Open-source licenses**.
+Pares uses the [MIT License](LICENSE). Find third-party licenses in the Android app under **Info → Open-source licenses**.
