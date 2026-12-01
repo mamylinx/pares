@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func androidKey(t *testing.T) string {
@@ -105,5 +106,96 @@ func TestSSHPortDetection(t *testing.T) {
 	writeFile(t, cfg, "# comment\nPort 2222\nMatch User alice\nPort 3333\n")
 	if port := portFromConfig(cfg, filepath.Join(dir, "conf.d")); port != 2222 {
 		t.Fatalf("configured port = %d, want 2222", port)
+	}
+}
+
+func TestTempPairingLifecycleAndLimitIndependence(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("pairing requires a regular Linux user")
+	}
+	store, settings, _ := testWorkspace(t)
+	folder, err := store.SelectFolder(settings.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Dir(store.Receiver), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Receiver, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := privateDirectory(filepath.Dir(store.Authorized)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install 1 permanent key and create a temporary key; temp key must not count toward 2-key limit.
+	if _, err := store.InstallKey(folder, androidKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	session, err := store.CreateTempPairingKey(3 * time.Minute)
+	if err != nil {
+		t.Fatalf("CreateTempPairingKey failed: %v", err)
+	}
+	if len(session.PrivateKey) != ed25519.PrivateKeySize {
+		t.Fatalf("temp key len = %d, want %d", len(session.PrivateKey), ed25519.PrivateKeySize)
+	}
+	present, err := store.HasTempPairingKey(session.SessionID)
+	if err != nil || !present {
+		t.Fatalf("HasTempPairingKey = %v, %v", present, err)
+	}
+
+	secondPhone := androidKey(t)
+	wantHostKey := androidKey(t)
+	hostKey, err := store.completeTempPairingWithHostKey(session.SessionID, folder, secondPhone, func() (string, error) {
+		return wantHostKey, nil
+	})
+	if err != nil {
+		t.Fatalf("completeTempPairingWithHostKey failed: %v", err)
+	}
+	if hostKey != wantHostKey {
+		t.Fatalf("hostKey = %q, want %q", hostKey, wantHostKey)
+	}
+	present, err = store.HasTempPairingKey(session.SessionID)
+	if err != nil || present {
+		t.Fatalf("expected temp key removed after completion, got %v, %v", present, err)
+	}
+	if keys := mustManagedKeys(t, store); len(keys) != 2 {
+		t.Fatalf("managed keys = %d, want 2", len(keys))
+	}
+
+	// Replaying the completed session must fail.
+	if _, err := store.completeTempPairingWithHostKey(session.SessionID, folder, androidKey(t), func() (string, error) {
+		return wantHostKey, nil
+	}); err == nil {
+		t.Fatal("expected replay of completed session to fail")
+	}
+
+	// Expired session must be rejected and cleaned up.
+	expired, err := store.CreateTempPairingKey(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := save(store.tempRecordPath(expired.SessionID), tempPairingRecord{ExpiresAt: time.Now().Add(-time.Minute).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.completeTempPairingWithHostKey(expired.SessionID, folder, androidKey(t), func() (string, error) {
+		return wantHostKey, nil
+	}); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected expired error, got %v", err)
+	}
+	if present, _ := store.HasTempPairingKey(expired.SessionID); present {
+		t.Fatal("expected expired temp key to be removed")
+	}
+
+	// Manual removal of an unused temp key.
+	unused, err := store.CreateTempPairingKey(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveTempPairingKey(unused.SessionID); err != nil {
+		t.Fatalf("RemoveTempPairingKey failed: %v", err)
+	}
+	if present, _ := store.HasTempPairingKey(unused.SessionID); present {
+		t.Fatal("expected unused temp key to be removed")
 	}
 }

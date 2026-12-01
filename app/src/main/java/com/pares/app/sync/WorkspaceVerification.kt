@@ -23,6 +23,9 @@ internal class WorkspaceVerification(
         private const val MIN_FREE_BYTES = 50L * 1024L * 1024L
     }
 
+    fun connectivityManager(): ConnectivityManager =
+        context.getSystemService(ConnectivityManager::class.java)
+
     fun verifyWorkspacePairing(
         config: PairingConfig,
         store: WorkspaceStore = files.workspaceStore(config),

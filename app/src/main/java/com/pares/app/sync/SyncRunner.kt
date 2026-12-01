@@ -43,7 +43,7 @@ class SyncRunner(private val context: Context) {
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<UiSyncState> = _state.asStateFlow()
 
-    internal val pairingCoordinator = PairingCoordinator(scope, _state, activeRun, fileLock, files, binaries, verification)
+    internal val pairingCoordinator = PairingCoordinator(scope, _state, activeRun, fileLock, files, binaries, verification, context.cacheDir, wifi)
 
     init {
         notifications.ensureNotificationChannel()

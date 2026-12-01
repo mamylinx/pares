@@ -70,6 +70,44 @@ func newWorkspace(store Store, settings Settings, fingerprint string) (workspace
 	}, nil
 }
 
+func Pair(store Store, sessionID string, in io.Reader, out io.Writer) error {
+	return pairWithHostKey(store, sessionID, in, out, HostKey)
+}
+
+func pairWithHostKey(store Store, sessionID string, in io.Reader, out io.Writer, hostKeyFn func() (string, error)) error {
+	if os.Geteuid() == 0 {
+		return errors.New("run Pares as your regular Linux user")
+	}
+	if !tempSessionID.MatchString(sessionID) {
+		return fmt.Errorf("invalid pairing session %q", sessionID)
+	}
+	data, err := io.ReadAll(io.LimitReader(in, maxRequest+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxRequest {
+		return errors.New("pairing request is too large")
+	}
+	var req struct {
+		PublicKey string `json:"publicKey"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		return fmt.Errorf("invalid pairing request: %w", err)
+	}
+	root := store.SelectedFolder()
+	if root == "" {
+		return errors.New("no sync folder selected on Linux")
+	}
+	hostPubKey, err := store.completeTempPairingWithHostKey(sessionID, root, req.PublicKey, hostKeyFn)
+	if err != nil {
+		return fmt.Errorf("pairing session %s: %w", sessionID, err)
+	}
+	return json.NewEncoder(out).Encode(response{
+		"ok":         true,
+		"hostPubKey": hostPubKey,
+	})
+}
+
 func Receive(store Store, fingerprint, command string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if os.Geteuid() == 0 || !keyID.MatchString(fingerprint) || (command != controlCommand && command != rsyncCommand) {
 		return errors.New("invalid workspace session")

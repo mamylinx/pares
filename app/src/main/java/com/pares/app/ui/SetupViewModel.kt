@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pares.app.model.PairingQrPayload
 import com.pares.app.sync.PairingCoordinator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -16,23 +17,17 @@ internal class SetupViewModel(private val pairing: PairingCoordinator) : ViewMod
     var isSubmitting by mutableStateOf(false)
         private set
 
-    fun generateKey(folder: String) = submit { pairing.generateManagedKey(folder).getOrThrow() }
+    fun pairViaQr(payload: PairingQrPayload, ssid: String, folder: String) =
+        submit { pairing.pairViaQr(payload, ssid, folder) }
 
     fun restorePairing() = submit("Previous pairing restored") {
         pairing.restorePreviousPairing().getOrThrow()
     }
 
-    fun verifyPairing(ssid: String, host: String, port: Int?, user: String, hostKey: String, folder: String) =
-        submit { pairing.verifyManagedPairing(ssid, host, port, user, hostKey, folder) }
-
-    fun activatePairing() = submit { pairing.confirmManagedPairing().getOrThrow() }
-
-    fun cancelPairing() = submit { pairing.cancelManagedPairing().getOrThrow() }
-
     fun switchFolder(folder: String) = submit { pairing.switchAndroidSyncFolder(folder) }
 
-    fun onPublicKeyCopied() {
-        feedback = "Copied phone public key"
+    fun reportQrError(message: String) {
+        feedback = message
     }
 
     private fun submit(success: String? = null, action: () -> Unit) {

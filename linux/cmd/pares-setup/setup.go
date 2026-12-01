@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
-	"image/color"
+	"os/user"
 	"strconv"
-	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -16,9 +18,13 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mamylinx/pares/linux/internal/pares"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
-const setupSpacing = 26
+const (
+	setupSpacing = 26
+	pairingQRTTL = 180 * time.Second
+)
 
 type setup struct {
 	statusArea fyne.CanvasObject
@@ -26,27 +32,33 @@ type setup struct {
 	store      pares.Store
 	ctx        context.Context
 
-	folder string
-	keys   []string
-	index  int
-	ssh    pares.SSHStatus
-	busy   bool
+	folder      string
+	keys        []string
+	index       int
+	ssh         pares.SSHStatus
+	busy        bool
+	qrSessionID string
+	qrCancel    context.CancelFunc
 
-	folderPath, sshStatus, status             *widget.Label
-	phoneStatus, sshTitle, sshPort, keyCount  *canvas.Text
-	phoneStatusDot                            *canvas.Circle
-	sshTile, sshIconFrame                     *canvas.Rectangle
-	sshIconLines                              []*canvas.Line
-	publicKey                                 *widget.Entry
-	keyList                                   *widget.List
-	choose, check, configure, install, remove *widget.Button
-	emptyKeys, keyListArea, configureAction   fyne.CanvasObject
+	folderPath, sshStatus, status, qrMeta             *widget.Label
+	phoneStatus, sshTitle, sshPort, keyCount          *canvas.Text
+	phoneStatusDot                                    *canvas.Circle
+	sshTile, sshIconFrame                             *canvas.Rectangle
+	sshIconLines                                      []*canvas.Line
+	qrImage                                           *canvas.Image
+	qrDialog                                          dialog.Dialog
+	keyList                                           *widget.List
+	choose, check, configure, showQR, regenQR, remove *widget.Button
+	emptyKeys, keyListArea, configureAction           fyne.CanvasObject
 }
 
 func newSetup(window fyne.Window, store pares.Store) *setup {
 	ctx, cancel := context.WithCancel(context.Background())
-	window.SetOnClosed(cancel)
 	s := &setup{window: window, store: store, ctx: ctx, index: -1, folder: store.SelectedFolder()}
+	window.SetOnClosed(func() {
+		s.stopQRSession()
+		cancel()
+	})
 
 	s.status = wrappedLabel("")
 	closeButton := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
@@ -137,29 +149,25 @@ func (s *setup) sshPanel() fyne.CanvasObject {
 		details,
 	)
 	s.check = widget.NewButtonWithIcon("Check SSH", theme.ViewRefreshIcon(), s.checkSSH)
-	hostKey := widget.NewButtonWithIcon("Copy host key", theme.ContentCopyIcon(), s.copyHostKey)
 	s.configure = widget.NewButton("Install OpenSSH", s.configureSSH)
 	s.configureAction = pill(s.configure, 0, 44)
 	s.configureAction.Hide()
-	actions := row(10, pill(s.check, 137, 44), pill(hostKey, 157, 44), s.configureAction)
+	actions := row(10, pill(s.check, 137, 44), s.configureAction)
 
 	return section("SSH connection", inset(column(15, connection, divider(), actions), 18, 16, 21, 21))
 }
 
 func (s *setup) phonePanel() fyne.CanvasObject {
-	s.publicKey = widget.NewEntry()
-	s.publicKey.TextStyle.Monospace = true
-	s.publicKey.SetPlaceHolder("ssh-ed25519 AAAA…")
-	s.publicKey.OnChanged = func(string) { s.updateButtons() }
-	s.publicKey.OnSubmitted = func(string) {
-		if !s.install.Disabled() {
-			s.installKey()
-		}
-	}
-	s.install = widget.NewButton("Install key", s.installKey)
-	s.install.Importance = widget.HighImportance
+	s.showQR = widget.NewButton("Show Pairing QR", s.startQRPairing)
+	s.showQR.Importance = widget.HighImportance
+	s.regenQR = widget.NewButtonWithIcon("Regenerate QR", theme.ViewRefreshIcon(), s.startQRPairing)
 	s.remove = widget.NewButtonWithIcon("Remove selected key", theme.DeleteIcon(), s.removeKey)
 	s.remove.Importance = widget.LowImportance
+
+	s.qrImage = &canvas.Image{FillMode: canvas.ImageFillContain, ScaleMode: canvas.ImageScalePixels}
+	s.qrImage.SetMinSize(fyne.NewSquareSize(260))
+	s.qrMeta = wrappedLabel("")
+	s.qrMeta.TextStyle.Monospace = true
 
 	s.keyList = widget.NewList(
 		func() int { return len(s.keys) },
@@ -193,34 +201,9 @@ func (s *setup) phonePanel() fyne.CanvasObject {
 	s.keyListArea = sized(0, 145, s.keyList)
 	s.keyListArea.Hide()
 
-	label := textLabel("Android public key", 12, secondaryText, false)
-	caption := container.NewStack(
-		canvas.NewRectangle(rgb(cardBackground)),
-		inset(label, 0, 0, 4, 4),
-	)
-	labelOffset := caption.MinSize().Height / 2
-
-	outline := canvas.NewRectangle(color.Transparent)
-	outline.CornerRadius = 14
-	outline.StrokeColor = rgb(mutedText)
-	outline.StrokeWidth = 1
-	entry := container.NewThemeOverride(s.publicKey, transparentInputTheme{Theme: fyne.CurrentApp().Settings().Theme()})
-	field := container.NewStack(outline, sized(0, 48, entry))
-	labeledField := container.NewStack(
-		inset(field, labelOffset, 0, 0, 0),
-		container.NewVBox(container.NewHBox(
-			inset(caption, 0, 0, 12, 0),
-			layout.NewSpacer(),
-		)),
-	)
-
-	input := container.NewBorder(nil, nil, nil,
-		inset(pill(s.install, 112, 48), labelOffset, 0, 8, 0),
-		labeledField,
-	)
 	form := column(10,
-		input,
-		textLabel("Paste the public key shown in the Pares app on your phone.", 13, mutedText, false),
+		pill(s.showQR, 180, 44),
+		textLabel("Scan the QR code in the Pares app on your phone to pair over SSH.", 13, mutedText, false),
 	)
 	s.keyCount = textLabel("0", 12, secondaryText, false)
 	managedLabel := container.NewCenter(textLabel("Managed keys", 15, textColor, true))
@@ -251,7 +234,8 @@ func (s *setup) updateButtons() {
 	setEnabled(s.choose, !s.busy)
 	setEnabled(s.check, !s.busy)
 	setEnabled(s.configure, !s.busy)
-	setEnabled(s.install, !s.busy && s.folder != "" && s.ssh.State == pares.SSHListening && strings.TrimSpace(s.publicKey.Text) != "")
+	setEnabled(s.showQR, !s.busy && s.folder != "" && s.ssh.State == pares.SSHListening)
+	setEnabled(s.regenQR, !s.busy && s.folder != "" && s.ssh.State == pares.SSHListening)
 	setEnabled(s.remove, !s.busy && s.index >= 0)
 }
 
@@ -407,14 +391,168 @@ func (s *setup) checkSSH() {
 	}()
 }
 
-func (s *setup) copyHostKey() {
-	key, err := pares.HostKey()
-	if err != nil {
-		s.report("Could not read the SSH host key. " + err.Error())
+func (s *setup) stopQRSession() {
+	if s.qrCancel != nil {
+		s.qrCancel()
+		s.qrCancel = nil
+	}
+	if s.qrSessionID != "" {
+		_ = s.store.RemoveTempPairingKey(s.qrSessionID)
+		s.qrSessionID = ""
+	}
+}
+
+func (s *setup) closeQRDialog() {
+	if s.qrDialog != nil {
+		d := s.qrDialog
+		s.qrDialog = nil
+		d.Hide()
+	}
+}
+
+func (s *setup) showQRDialog() {
+	if s.qrDialog != nil {
 		return
 	}
-	s.window.Clipboard().SetContent(key)
-	s.report("Copied the workstation’s default Ed25519 host key. Custom SSH services may use another key.")
+	content := column(12,
+		textLabel("Scan this QR code in the Pares Android app.", 14, secondaryText, false),
+		container.NewCenter(s.qrImage),
+		s.qrMeta,
+		container.NewCenter(pill(s.regenQR, 170, 40)),
+	)
+	d := dialog.NewCustom("Pair your phone", "Close", inset(content, 8, 8, 12, 12), s.window)
+	d.SetOnClosed(func() {
+		s.qrDialog = nil
+		s.stopQRSession()
+	})
+	s.qrDialog = d
+	d.Show()
+}
+
+func (s *setup) startQRPairing() {
+	s.stopQRSession()
+	s.startWork()
+	//s.report("Generating pairing QR code…")
+	go func() {
+		status := pares.CheckSSH(s.ctx)
+		if status.State != pares.SSHListening {
+			s.finishWork(func() {
+				s.updateSSH(status)
+				s.closeQRDialog()
+				s.report("Check SSH availability before showing a pairing QR code.")
+			})
+			return
+		}
+		host, hostErr := pares.PrimaryAddress()
+		fp, fpErr := pares.HostKeyFingerprint()
+		account, userErr := user.Current()
+		var session pares.TempPairingSession
+		var sessErr error
+		if hostErr == nil && fpErr == nil && userErr == nil {
+			session, sessErr = s.store.CreateTempPairingKey(pairingQRTTL)
+		}
+		var qrErr error
+		var payloadBytes []byte
+		var qr *qrcode.QRCode
+		if hostErr == nil && fpErr == nil && userErr == nil && sessErr == nil {
+			payload := struct {
+				V  int    `json:"v"`
+				H  string `json:"h"`
+				P  int    `json:"p"`
+				U  string `json:"u"`
+				FP string `json:"fp"`
+				K  string `json:"k"`
+			}{
+				V:  1,
+				H:  host,
+				P:  status.Port,
+				U:  account.Username,
+				FP: fp,
+				K:  base64.RawURLEncoding.EncodeToString(session.PrivateKey),
+			}
+			payloadBytes, qrErr = json.Marshal(payload)
+			if qrErr == nil {
+				qr, qrErr = qrcode.New(string(payloadBytes), qrcode.Medium)
+			}
+		}
+
+		s.finishWork(func() {
+			s.updateSSH(status)
+			for _, err := range []error{hostErr, fpErr, userErr, sessErr, qrErr} {
+				if err != nil {
+					if session.SessionID != "" {
+						_ = s.store.RemoveTempPairingKey(session.SessionID)
+					}
+					s.closeQRDialog()
+					s.report("Could not generate pairing QR code. " + err.Error())
+					return
+				}
+			}
+			qrCtx, qrCancel := context.WithCancel(s.ctx)
+			s.qrSessionID = session.SessionID
+			s.qrCancel = qrCancel
+			s.qrImage.Image = qr.Image(300)
+			s.qrImage.Refresh()
+			s.qrMeta.SetText(fmt.Sprintf("Session %s — expires in 180s", session.SessionID[:8]))
+			s.showQRDialog()
+			//s.report("Scan the QR code in the Pares Android app.")
+			go s.watchQRSession(qrCtx, session)
+		})
+	}()
+}
+
+func (s *setup) watchQRSession(qrCtx context.Context, session pares.TempPairingSession) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-qrCtx.Done():
+			return
+		case <-ticker.C:
+			present, err := s.store.HasTempPairingKey(session.SessionID)
+			if err == nil && !present {
+				fyne.Do(func() {
+					if s.qrSessionID != session.SessionID {
+						return
+					}
+					s.qrSessionID = ""
+					if s.qrCancel != nil {
+						s.qrCancel()
+						s.qrCancel = nil
+					}
+					s.closeQRDialog()
+					if err := s.refreshKeys(""); err != nil {
+						s.report("Phone paired, but could not refresh managed keys. " + err.Error())
+						return
+					}
+					s.report("Phone paired over SSH.")
+				})
+				return
+			}
+			remaining := int(time.Until(session.ExpiresAt).Seconds())
+			if remaining <= 0 {
+				_ = s.store.RemoveTempPairingKey(session.SessionID)
+				fyne.Do(func() {
+					if s.qrSessionID != session.SessionID {
+						return
+					}
+					s.qrSessionID = ""
+					if s.qrCancel != nil {
+						s.qrCancel()
+						s.qrCancel = nil
+					}
+					s.closeQRDialog()
+					s.report("Pairing QR code expired. Generate a new one to pair.")
+				})
+				return
+			}
+			fyne.Do(func() {
+				if s.qrSessionID == session.SessionID {
+					s.qrMeta.SetText(fmt.Sprintf("Session %s — expires in %ds", session.SessionID[:8], remaining))
+				}
+			})
+		}
+	}
 }
 
 func (s *setup) configureSSH() {
@@ -442,36 +580,6 @@ func (s *setup) configureSSH() {
 			})
 		}()
 	}, s.window)
-}
-
-func (s *setup) installKey() {
-	root, value := s.folder, s.publicKey.Text
-	s.startWork()
-	s.report("Checking SSH before installing the phone key…")
-	go func() {
-		status := pares.CheckSSH(s.ctx)
-		var key string
-		var err error
-		if status.State == pares.SSHListening && s.ctx.Err() == nil {
-			key, err = s.store.InstallKey(root, value)
-		}
-		s.finishWork(func() {
-			s.updateSSH(status)
-			switch {
-			case err != nil:
-				s.report("Could not install the phone key. " + err.Error())
-			case status.State != pares.SSHListening:
-				s.report("Check SSH availability before installing a phone key.")
-			default:
-				s.publicKey.SetText("")
-				if err := s.refreshKeys(key); err != nil {
-					s.report("Phone key installed. Could not refresh managed keys. " + err.Error())
-					return
-				}
-				s.report("Phone key installed. Verify both directions in Android Setup.")
-			}
-		})
-	}()
 }
 
 func (s *setup) removeKey() {

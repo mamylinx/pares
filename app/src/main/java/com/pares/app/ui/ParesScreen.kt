@@ -45,10 +45,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,12 +63,9 @@ import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.pares.app.R
-import com.pares.app.sync.LanDiscovery
 import com.pares.app.sync.SyncRunner
 import com.pares.app.workspace.WorkspaceFilesystem
 import com.pares.app.workspace.WorkspaceReview
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 
 @Composable
 internal fun ParesScreen(runner: SyncRunner, setup: SetupViewModel) {
@@ -108,29 +103,11 @@ internal fun ParesScreen(runner: SyncRunner, setup: SetupViewModel) {
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { isResumed = false }
 
     LaunchedEffect(isResumed, hasLocation) {
-        currentWifiSsid = if (isResumed && hasLocation) runner.readCurrentWifiSsid() else null
-    }
-
-    val discoveryInputs = Triple(ssid.trim(), form.portText.toIntOrNull(), form.hostPubKey.trim())
-    val fillDiscoveredHost by rememberUpdatedState({ inputs: Triple<String, Int?, String>, previousHost: String, ip: String ->
-        if (showSetup && form.host == previousHost && inputs == discoveryInputs) form.host = ip
-    })
-    LaunchedEffect(showSetup, isResumed, hasLocation, form.hostKeyFocused, form.host.isBlank(), discoveryInputs) {
-        val (officeSsid, port, hostKey) = discoveryInputs
-        if (!showSetup || !isResumed || !hasLocation || form.hostKeyFocused ||
-            (!form.hostKeyEdited && form.host.isNotBlank()) ||
-            officeSsid.isBlank() || port == null || port !in 1..65535
-        ) return@LaunchedEffect
-
-        delay(500)
-        if (LanDiscovery.parseHostKeyTokens(hostKey) == null) return@LaunchedEffect
-        snapshotFlow { state.isDiscoveringHost || state.isVerifyingPairing || state.isRunning }.first { !it }
-        if (!form.hostKeyEdited && form.host.isNotBlank()) return@LaunchedEffect
-        val previousHost = form.host
-        runner.discoverWorkstationIp(officeSsid, port, hostKey) { ip ->
-            fillDiscoveredHost(discoveryInputs, previousHost, ip)
+        if (isResumed && hasLocation) {
+            currentWifiSsid = runner.readCurrentWifiSsid()
+        } else if (!hasLocation) {
+            currentWifiSsid = null
         }
-        form.hostKeyEdited = false
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(

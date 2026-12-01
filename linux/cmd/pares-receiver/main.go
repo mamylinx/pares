@@ -12,7 +12,7 @@ import (
 
 func main() {
 	unix.Umask(0o077)
-	if len(os.Args) != 2 {
+	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[1] == "--pair") {
 		os.Exit(1)
 	}
 	store, err := pares.NewStore("")
@@ -20,7 +20,11 @@ func main() {
 		store.Receiver, err = os.Executable()
 	}
 	if err == nil {
-		err = pares.Receive(store, os.Args[1], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout, os.Stderr)
+		if len(os.Args) == 3 {
+			err = pares.Pair(store, os.Args[2], os.Stdin, os.Stdout)
+		} else {
+			err = pares.Receive(store, os.Args[1], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout, os.Stderr)
+		}
 	}
 	if err == nil {
 		return

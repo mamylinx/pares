@@ -18,7 +18,6 @@ import com.pares.app.workspace.WorkspaceChoice
 import com.pares.app.workspace.WorkspaceReview
 import com.pares.app.workspace.WorkspaceSide
 import com.pares.app.workspace.workspaceName
-import java.io.File
 
 @Composable
 internal fun WorkspaceReviewDialog(

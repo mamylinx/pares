@@ -2,11 +2,15 @@ package pares
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -122,6 +126,96 @@ func regularFile(path string) bool {
 func HostKey() (string, error) {
 	data, err := os.ReadFile("/etc/ssh/ssh_host_ed25519_key.pub")
 	return strings.TrimSpace(string(data)), err
+}
+
+// HostKeyFingerprint returns the unpadded URL-safe Base64 SHA-256 digest of the
+// decoded binary ssh-ed25519 host public key blob.
+func HostKeyFingerprint() (string, error) {
+	key, err := HostKey()
+	if err != nil {
+		return "", err
+	}
+	return HostKeyFingerprintFrom(key)
+}
+
+// HostKeyFingerprintFrom computes the unpadded URL-safe Base64 SHA-256 digest
+// of the decoded binary ssh-ed25519 blob from an OpenSSH public key line.
+func HostKeyFingerprintFrom(keyLine string) (string, error) {
+	token, _, err := parseKey(keyLine)
+	if err != nil {
+		return "", err
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(token)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+}
+
+func isIgnoredInterface(name string) bool {
+	if name == "lo" {
+		return true
+	}
+	for _, prefix := range []string{"docker", "virbr", "veth", "br-", "tun", "wg", "tailscale"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// PrimaryAddress selects the active LAN IPv4 (preferred) or IPv6 address,
+// filtering out loopback, link-local, container/VM bridges, and VPN interfaces.
+func PrimaryAddress() (string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	return primaryAddressFrom(ifaces, func(iface net.Interface) ([]net.Addr, error) {
+		return iface.Addrs()
+	})
+}
+
+func primaryAddressFrom(ifaces []net.Interface, addrsFor func(net.Interface) ([]net.Addr, error)) (string, error) {
+	sorted := make([]net.Interface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isIgnoredInterface(iface.Name) {
+			continue
+		}
+		sorted = append(sorted, iface)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Index < sorted[j].Index
+	})
+
+	var fallbackIPv6 string
+	for _, iface := range sorted {
+		addrs, err := addrsFor(iface)
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipNet.IP
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || !ip.IsGlobalUnicast() {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				return ip4.String(), nil
+			}
+			if fallbackIPv6 == "" {
+				fallbackIPv6 = ip.String()
+			}
+		}
+	}
+	if fallbackIPv6 != "" {
+		return fallbackIPv6, nil
+	}
+	return "", errors.New("no active LAN network address found")
 }
 
 func ConfigureSSH(ctx context.Context, state SSHState) error {

@@ -314,3 +314,58 @@ func TestPrivateStorage(t *testing.T) {
 		t.Fatal("accepted a publicly readable private file")
 	}
 }
+
+func TestPairStdinStdoutAndValidation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("pairing requires a regular Linux user")
+	}
+	store, settings, _ := testWorkspace(t)
+	if _, err := store.SelectFolder(settings.Root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Dir(store.Receiver), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Receiver, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := privateDirectory(filepath.Dir(store.Authorized)); err != nil {
+		t.Fatal(err)
+	}
+
+	session, err := store.CreateTempPairingKey(3 * time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey := androidKey(t)
+	wantHostKey := androidKey(t)
+	reqBytes, _ := json.Marshal(map[string]string{"publicKey": phoneKey})
+	var out bytes.Buffer
+	if err := pairWithHostKey(store, session.SessionID, bytes.NewReader(reqBytes), &out, func() (string, error) {
+		return wantHostKey, nil
+	}); err != nil {
+		t.Fatalf("pairWithHostKey failed: %v", err)
+	}
+	var resp struct {
+		OK         bool   `json:"ok"`
+		HostPubKey string `json:"hostPubKey"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid stdout JSON: %v", err)
+	}
+	if !resp.OK || resp.HostPubKey != wantHostKey {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	// Unknown or invalid session must fail with identifying error.
+	if err := pairWithHostKey(store, "bad-session", strings.NewReader(`{}`), &out, func() (string, error) {
+		return wantHostKey, nil
+	}); err == nil || !strings.Contains(err.Error(), "bad-session") {
+		t.Fatalf("expected invalid session error, got %v", err)
+	}
+	if err := pairWithHostKey(store, session.SessionID, bytes.NewReader(reqBytes), &out, func() (string, error) {
+		return wantHostKey, nil
+	}); err == nil || !strings.Contains(err.Error(), session.SessionID) {
+		t.Fatalf("expected session error on replay, got %v", err)
+	}
+}

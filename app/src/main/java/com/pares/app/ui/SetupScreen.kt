@@ -1,31 +1,31 @@
 package com.pares.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.pares.app.model.PairingQrPayload
 import com.pares.app.sync.UiSyncState
-import com.pares.app.workspace.WorkspaceFilesystem
 
 @Composable
 internal fun SetupScreen(
@@ -43,20 +43,46 @@ internal fun SetupScreen(
     onChooseFolder: () -> Unit,
     onRestore: () -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
-    val focusManager = LocalFocusManager.current
-    val pending = state.pendingPairing
-    val switchesActiveFolder = state.pairing.isConfigured && pending == null
+    val context = LocalContext.current
+    val switchesActiveFolder = state.pairing.isConfigured && state.pendingPairing == null
     val editable = !state.isVerifyingPairing && !setup.isSubmitting
+    val canScanQr = editable && hasStorage && hasLocation && syncFolder.isNotBlank() && ssid.isNotBlank()
 
-    val verifiedInputs = pending != null &&
-        pending.officeSsid == ssid.trim() &&
-        pending.host == form.host.trim() &&
-        pending.port == form.portText.toIntOrNull() &&
-        pending.inboxUser == form.sshUser.trim() &&
-        pending.hostPubKey == form.hostPubKey.trim() &&
-        WorkspaceFilesystem.resolveRoot(pending.syncFolder).absolutePath ==
-        WorkspaceFilesystem.resolveRoot(syncFolder).absolutePath
+    val latestSsid by rememberUpdatedState(ssid)
+    val latestSyncFolder by rememberUpdatedState(syncFolder)
+    val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents == null) {
+            Log.i("pares", "QR scan canceled or returned empty contents")
+            return@rememberLauncherForActivityResult
+        }
+        Log.i("pares", "QR scanned (${contents.length} chars), parsing payload")
+        PairingQrPayload.parse(contents).fold(
+            onSuccess = { payload -> setup.pairViaQr(payload, latestSsid, latestSyncFolder) },
+            onFailure = { err ->
+                Log.w("pares", "QR parse failed: ${err.message}")
+                setup.reportQrError(err.message ?: "Invalid pairing QR code")
+            },
+        )
+    }
+    val launchScanner: () -> Unit = {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan the QR code in Pares Setup on Linux")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        qrLauncher.launch(options)
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchScanner()
+        } else {
+            setup.reportQrError("Camera permission is required to scan the setup QR code")
+        }
+    }
     LazyColumn(
         modifier = Modifier.widthIn(max = 560.dp).fillMaxSize(),
         state = scroll,
@@ -89,53 +115,10 @@ internal fun SetupScreen(
         }
         item(SetupSection.Workstation.name) {
             SetupSectionBlock("Workstation") {
-                SetupForm {
-                    SetupField(
-                        value = form.sshUser,
-                        onValueChange = { form.sshUser = it },
-                        label = "SSH username",
-                        enabled = editable,
-                    )
-                    SetupField(
-                        value = form.hostPubKey,
-                        onValueChange = {
-                            if (form.hostPubKey.trim() != it.trim()) form.hostKeyEdited = true
-                            form.hostPubKey = it
-                        },
-                        label = "Host public key",
-                        modifier = Modifier.onFocusChanged { form.hostKeyFocused = it.isFocused },
-                        supporting = "Confirms your phone is talking to the right machine.",
-                        singleLine = false,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                        enabled = editable,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SetupField(
-                            value = form.host,
-                            onValueChange = {
-                                form.hostKeyEdited = false
-                                form.host = it
-                            },
-                            label = "Host or IP",
-                            modifier = Modifier.weight(1f),
-                            icon = SyncIcon.Computer,
-                            supporting = if (state.isDiscoveringHost) "Scanning Wi-Fi…" else null,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            enabled = editable,
-                        )
-                        SetupField(
-                            value = form.portText,
-                            onValueChange = { form.portText = it },
-                            label = "SSH port",
-                            modifier = Modifier.width(84.dp),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            enabled = editable,
-                        )
-                    }
-                }
-                if (pending == null && !state.isDiscoveringHost && state.pairingFeedback.isNotBlank()) {
-                    SetupFeedback(state.pairingFeedback)
+                if (state.pairing.isConfigured) {
+                    Text("${state.pairing.inboxUser}@${state.pairing.host}:${state.pairing.port}")
+                } else {
+                    Text("Scan the QR code in Pares Setup on Linux to fill workstation details automatically.")
                 }
             }
         }
@@ -156,58 +139,34 @@ internal fun SetupScreen(
             }
         }
         item(SetupSection.Security.name) {
-            SetupSectionBlock("Security") {
-                if (pending == null) {
-                    OutlinedButton(
+            SetupSectionBlock("Pair") {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = canScanQr,
+                    onClick = {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            launchScanner()
+                        } else {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    },
+                ) {
+                    Text(if (state.isVerifyingPairing) "Pairing…" else "Scan Setup QR")
+                }
+                if (!hasStorage || !hasLocation || syncFolder.isBlank()) {
+                    SetupFeedback("Grant storage and location permissions and choose a sync folder before scanning.")
+                }
+                if (state.hasPreviousPairing) {
+                    TextButton(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = editable,
-                        onClick = { setup.generateKey(syncFolder) },
-                    ) {
-                        ButtonLabel(
-                            SyncIcon.Key,
-                            if (state.pairing.isConfigured) "Generate replacement key" else "Generate shared-folder key",
-                        )
-                    }
-                    if (state.hasPreviousPairing) {
-                        TextButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = editable && !state.isRunning,
-                            onClick = onRestore,
-                        ) { Text("Restore previous pairing") }
-                    }
-                } else {
-                    SetupForm {
-                        Text("Install this public key in Pares Setup on Linux.")
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                clipboard.setText(AnnotatedString(state.pendingPublicKey))
-                                setup.onPublicKeyCopied()
-                            },
-                        ) { Text("Copy phone public key") }
-                        Button(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = editable && !state.isDiscoveringHost,
-                            onClick = {
-                                setup.verifyPairing(ssid, form.host, form.portText.toIntOrNull(), form.sshUser, form.hostPubKey, syncFolder)
-                            },
-                        ) { Text(if (state.isVerifyingPairing) "Verifying…" else "Verify shared folder") }
-                        if (state.pairingVerified) {
-                            Button(
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = editable && verifiedInputs,
-                                onClick = setup::activatePairing,
-                            ) { Text("Activate pairing") }
-                        }
-                        TextButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = editable,
-                            onClick = setup::cancelPairing,
-                        ) { Text("Cancel pending pairing") }
-                        if (state.pairingFeedback.isNotBlank()) {
-                            SetupFeedback(state.pairingFeedback)
-                        }
-                    }
+                        enabled = editable && !state.isRunning,
+                        onClick = onRestore,
+                    ) { Text("Restore previous pairing") }
+                }
+                if (state.pairingFeedback.isNotBlank()) {
+                    SetupFeedback(state.pairingFeedback)
                 }
                 setup.feedback?.let { SetupFeedback(it) }
             }

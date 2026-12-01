@@ -42,7 +42,9 @@ abstract class GenerateLibraryLicenses : DefaultTask() {
                 (group == "org.jetbrains.kotlin" && module.startsWith("kotlin-stdlib")) ||
                 (group == "org.jetbrains.kotlinx" && module.startsWith("kotlinx-coroutines-")) ||
                 (group == "org.jetbrains" && module == "annotations") ||
-                (group == "com.google.guava" && module == "listenablefuture")
+                (group == "com.google.guava" && module == "listenablefuture") ||
+                (group == "com.journeyapps" && module == "zxing-android-embedded") ||
+                (group == "com.google.zxing" && module == "core")
         }
         check(unrecognized.isEmpty()) { "Add license notices for: ${unrecognized.joinToString()}" }
         val output = outputDirectory.file("licenses/apache-libraries.txt").get().asFile
@@ -132,6 +134,10 @@ dependencies {
 
     implementation(androidRsync)
     implementation(androidDropbear)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 androidComponents {
