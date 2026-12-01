@@ -105,10 +105,7 @@ func (t buttonTheme) Size(name fyne.ThemeSizeName) float32 {
 }
 
 func pill(button *widget.Button, width, height float32) fyne.CanvasObject {
-	styled := container.NewThemeOverride(button, buttonTheme{
-		Theme: fyne.CurrentApp().Settings().Theme(), strong: button.Importance == widget.HighImportance,
-	})
-	return sized(width, height, styled)
+	return sized(width, height, button)
 }
 
 type transparentInputTheme struct{ fyne.Theme }
