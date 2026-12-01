@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image/color"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -17,10 +18,13 @@ import (
 	"github.com/mamylinx/pares/linux/internal/pares"
 )
 
+const setupSpacing = 26
+
 type setup struct {
-	window fyne.Window
-	store  pares.Store
-	ctx    context.Context
+	statusArea fyne.CanvasObject
+	window     fyne.Window
+	store      pares.Store
+	ctx        context.Context
 
 	folder string
 	keys   []string
@@ -28,11 +32,15 @@ type setup struct {
 	ssh    pares.SSHStatus
 	busy   bool
 
-	folderPath, sshPort, sshStatus, emptyKeys, status *widget.Label
-	publicKey                                         *widget.Entry
-	keyList                                           *widget.List
-	choose, check, configure, install, remove         *widget.Button
-	configureAction                                   fyne.CanvasObject
+	folderPath, sshStatus, status             *widget.Label
+	phoneStatus, sshTitle, sshPort, keyCount  *canvas.Text
+	phoneStatusDot                            *canvas.Circle
+	sshTile, sshIconFrame                     *canvas.Rectangle
+	sshIconLines                              []*canvas.Line
+	publicKey                                 *widget.Entry
+	keyList                                   *widget.List
+	choose, check, configure, install, remove *widget.Button
+	emptyKeys, keyListArea, configureAction   fyne.CanvasObject
 }
 
 func newSetup(window fyne.Window, store pares.Store) *setup {
@@ -41,11 +49,28 @@ func newSetup(window fyne.Window, store pares.Store) *setup {
 	s := &setup{window: window, store: store, ctx: ctx, index: -1, folder: store.SelectedFolder()}
 
 	s.status = wrappedLabel("")
-	s.status.Hide()
-	title := heading("Pares Setup", theme.SizeNameHeadingText)
-	panels := container.New(layout.NewCustomPaddedVBoxLayout(12),
-		title, s.folderPanel(), s.sshPanel(), s.phonePanel(), s.status)
-	window.SetContent(container.NewVScroll(container.New(layout.NewCustomPaddedLayout(16, 16, 20, 20), panels)))
+	closeButton := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
+		s.statusArea.Hide()
+	})
+	closeButton.Importance = widget.LowImportance
+	message := container.NewBorder(nil, nil, nil, container.NewVBox(closeButton), s.status)
+	const notificationRadius = 14
+	card := sized(320, 0, container.NewStack(
+		cardShadow(notificationRadius),
+		rounded(cardBackground, notificationRadius, false),
+		inset(message, 8, 8, 12, 8),
+	))
+	bottomRight := container.NewHBox(
+		layout.NewSpacer(),
+		inset(card, 0, setupSpacing, 0, setupSpacing),
+	)
+	s.statusArea = container.NewBorder(nil, bottomRight, nil, nil)
+	s.statusArea.Hide()
+
+	panels := column(setupSpacing, s.header(), s.folderPanel(), s.sshPanel(), s.phonePanel())
+	content := container.NewVScroll(inset(panels, setupSpacing, setupSpacing, 41, 41))
+	window.SetPadded(false)
+	window.SetContent(container.NewStack(content, s.statusArea))
 	s.updateFolder()
 	if err := s.refreshKeys(""); err != nil {
 		s.report(err.Error())
@@ -60,41 +85,78 @@ func wrappedLabel(text string) *widget.Label {
 	return label
 }
 
+func (s *setup) header() fyne.CanvasObject {
+	logo := canvas.NewImageFromResource(paresLogo)
+	logo.FillMode = canvas.ImageFillContain
+	logo.CornerRadius = 17
+	logo.SetMinSize(fyne.NewSquareSize(60))
+	title := textLabel("Pares Setup", 29, textColor, true)
+	subtitle := textLabel("Sync a folder with your Android phone over SSH.", 14, secondaryText, false)
+	s.phoneStatus = textLabel("Waiting for phone", 14, secondaryText, false)
+	s.phoneStatusDot = canvas.NewCircle(rgb(mutedText))
+	s.phoneStatusDot.Resize(fyne.NewSquareSize(8))
+	dot := container.NewCenter(graphic(8, 8, s.phoneStatusDot))
+	status := badge(row(8, dot, s.phoneStatus), cardBackground, 34, 11, true)
+
+	return container.NewBorder(nil, nil,
+		inset(logo, 0, 0, 0, 12),
+		container.NewCenter(status),
+		container.NewVBox(column(2, title, subtitle)),
+	)
+}
+
 func (s *setup) folderPanel() fyne.CanvasObject {
 	s.folderPath = widget.NewLabel("")
+	s.folderPath.TextStyle.Monospace = true
 	s.folderPath.Truncation = fyne.TextTruncateEllipsis
-	s.choose = widget.NewButtonWithIcon("Choose folder", theme.FolderOpenIcon(), s.chooseFolder)
-	return panel(container.NewVBox(
-		heading("Sync folder", theme.SizeNameSubHeadingText),
-		container.NewBorder(nil, nil, nil, pill(s.choose), s.folderPath),
-	))
+	s.choose = widget.NewButton("Choose folder", s.chooseFolder)
+	symbol := symbolTile(rounded(folderSurface, 14, false), 44, folderSymbol())
+	caption := textLabel("Selected folder", 14, mutedText, false)
+	description := inset(column(2, caption, compactLabel(s.folderPath, textColor)), 2, 0, 0, 0)
+
+	content := container.NewBorder(nil, nil,
+		inset(symbol, 0, 0, 0, 12),
+		pill(s.choose, 134, 44),
+		container.NewVBox(description),
+	)
+	return section("Sync folder", inset(content, 19, 19, 21, 21))
 }
 
 func (s *setup) sshPanel() fyne.CanvasObject {
-	s.sshStatus = wrappedLabel("Checking SSH…")
-	s.sshPort = widget.NewLabel("")
+	s.sshTitle = textLabel("Checking SSH…", 16, textColor, false)
+	s.sshStatus = wrappedLabel("")
+	s.sshPort = textLabel("Port —", 13, secondaryText, false)
+	s.sshPort.TextStyle.Monospace = true
+	var tile fyne.CanvasObject
+	s.sshTile, s.sshIconFrame, s.sshIconLines, tile = terminalSymbol()
+	port := badge(s.sshPort, controlSurface, 28, 12, false)
+	details := inset(column(2, s.sshTitle, compactLabel(s.sshStatus, secondaryText)), 2, 0, 0, 0)
+	connection := container.NewBorder(nil, nil,
+		inset(container.NewCenter(tile), 0, 0, 0, 12),
+		container.NewCenter(port),
+		details,
+	)
 	s.check = widget.NewButtonWithIcon("Check SSH", theme.ViewRefreshIcon(), s.checkSSH)
-	hostKey := widget.NewButtonWithIcon("Copy SSH host key", theme.ContentCopyIcon(), s.copyHostKey)
+	hostKey := widget.NewButtonWithIcon("Copy host key", theme.ContentCopyIcon(), s.copyHostKey)
 	s.configure = widget.NewButton("Install OpenSSH", s.configureSSH)
-	s.configureAction = pill(s.configure)
+	s.configureAction = pill(s.configure, 0, 44)
 	s.configureAction.Hide()
-	return panel(container.NewVBox(
-		container.NewBorder(nil, nil, nil, s.sshPort, heading("SSH connection", theme.SizeNameSubHeadingText)),
-		s.sshStatus,
-		container.NewHBox(pill(s.check), pill(hostKey), s.configureAction),
-	))
+	actions := row(10, pill(s.check, 137, 44), pill(hostKey, 157, 44), s.configureAction)
+
+	return section("SSH connection", inset(column(15, connection, divider(), actions), 18, 16, 21, 21))
 }
 
 func (s *setup) phonePanel() fyne.CanvasObject {
 	s.publicKey = widget.NewEntry()
-	s.publicKey.SetPlaceHolder("ssh-ed25519 …")
+	s.publicKey.TextStyle.Monospace = true
+	s.publicKey.SetPlaceHolder("ssh-ed25519 AAAA…")
 	s.publicKey.OnChanged = func(string) { s.updateButtons() }
 	s.publicKey.OnSubmitted = func(string) {
 		if !s.install.Disabled() {
 			s.installKey()
 		}
 	}
-	s.install = widget.NewButton("Install phone key", s.installKey)
+	s.install = widget.NewButton("Install key", s.installKey)
 	s.install.Importance = widget.HighImportance
 	s.remove = widget.NewButtonWithIcon("Remove selected key", theme.DeleteIcon(), s.removeKey)
 	s.remove.Importance = widget.LowImportance
@@ -119,22 +181,70 @@ func (s *setup) phonePanel() fyne.CanvasObject {
 		s.index = -1
 		s.updateButtons()
 	}
-	s.emptyKeys = widget.NewLabel("No phone keys installed.")
-	listHeight := canvas.NewRectangle(color.Transparent)
-	listHeight.SetMinSize(fyne.NewSize(0, 76))
-	list := container.NewStack(listHeight, s.keyList)
-	return panel(container.NewVBox(
-		heading("Pair your phone", theme.SizeNameSubHeadingText),
-		outlineEntry(s.publicKey, "Android public key", pill(s.install)),
-		widget.NewSeparator(),
-		container.NewBorder(nil, nil, nil, pill(s.remove), widget.NewLabel("Managed keys")),
-		container.NewStack(s.emptyKeys, list),
+	emptyCopy := column(4,
+		centeredLabel("No phone keys installed", 15, textColor),
+		centeredLabel("Keys you install will appear here.", 14, mutedText),
+	)
+	empty := column(12,
+		container.NewCenter(symbolTile(rounded(controlSurface, 26, false), 52, keySymbol())),
+		emptyCopy,
+	)
+	s.emptyKeys = sized(0, 145, container.NewCenter(empty))
+	s.keyListArea = sized(0, 145, s.keyList)
+	s.keyListArea.Hide()
+
+	label := textLabel("Android public key", 12, secondaryText, false)
+	caption := container.NewStack(
+		canvas.NewRectangle(rgb(cardBackground)),
+		inset(label, 0, 0, 4, 4),
+	)
+	labelOffset := caption.MinSize().Height / 2
+
+	outline := canvas.NewRectangle(color.Transparent)
+	outline.CornerRadius = 14
+	outline.StrokeColor = rgb(mutedText)
+	outline.StrokeWidth = 1
+	entry := container.NewThemeOverride(s.publicKey, transparentInputTheme{Theme: fyne.CurrentApp().Settings().Theme()})
+	field := container.NewStack(outline, sized(0, 48, entry))
+	labeledField := container.NewStack(
+		inset(field, labelOffset, 0, 0, 0),
+		container.NewVBox(container.NewHBox(
+			inset(caption, 0, 0, 12, 0),
+			layout.NewSpacer(),
+		)),
+	)
+
+	input := container.NewBorder(nil, nil, nil,
+		inset(pill(s.install, 112, 48), labelOffset, 0, 8, 0),
+		labeledField,
+	)
+	form := column(10,
+		input,
+		textLabel("Paste the public key shown in the Pares app on your phone.", 13, mutedText, false),
+	)
+	s.keyCount = textLabel("0", 12, secondaryText, false)
+	managedLabel := container.NewCenter(textLabel("Managed keys", 15, textColor, true))
+	managedTitle := row(10, managedLabel, badge(s.keyCount, controlSurface, 20, 9, false))
+	left := container.NewHBox(container.NewCenter(managedTitle), layout.NewSpacer())
+	managed := container.NewBorder(nil, nil, nil, pill(s.remove, 0, 44), left)
+	keys := column(15, managed, container.NewStack(s.emptyKeys, s.keyListArea))
+	return section("Pair your phone", column(0,
+		inset(form, 20, 18, 21, 21),
+		divider(),
+		inset(keys, 14, 10, 21, 21),
 	))
+}
+
+func centeredLabel(value string, size float32, shade uint32) *canvas.Text {
+	label := textLabel(value, size, shade, false)
+	label.Alignment = fyne.TextAlignCenter
+	return label
 }
 
 func (s *setup) report(text string) {
 	s.status.SetText(text)
-	s.status.Show()
+	s.statusArea.Show()
+	s.window.Content().Refresh()
 }
 
 func (s *setup) updateButtons() {
@@ -200,13 +310,24 @@ func (s *setup) refreshKeys(selected string) error {
 	s.keyList.UnselectAll()
 	s.keys = keys
 	s.index = -1
+	setText(s.keyCount, strconv.Itoa(len(keys)))
 	if len(keys) == 0 {
-		s.keyList.Hide()
+		s.keyListArea.Hide()
 		s.emptyKeys.Show()
+		s.phoneStatusDot.FillColor = rgb(mutedText)
+		setText(s.phoneStatus, "Waiting for phone")
 	} else {
 		s.emptyKeys.Hide()
-		s.keyList.Show()
+		s.keyListArea.Show()
+		s.phoneStatusDot.FillColor = rgb(successColor)
+		setText(s.phoneStatus, "Phone key installed")
+		if len(keys) > 1 {
+			setText(s.phoneStatus, fmt.Sprintf("%d phone keys installed", len(keys)))
+		}
 	}
+	s.phoneStatusDot.Refresh()
+	s.window.Content().Refresh()
+
 	s.keyList.Refresh()
 	for index, key := range keys {
 		if key == selected {
@@ -220,20 +341,43 @@ func (s *setup) refreshKeys(selected string) error {
 
 func (s *setup) updateSSH(status pares.SSHStatus) {
 	s.ssh = status
-	s.sshPort.SetText(fmt.Sprintf("Port %d", status.Port))
+	setText(s.sshPort, fmt.Sprintf("Port %d", status.Port))
 	s.sshStatus.SetText(status.Message)
+	title := "SSH unavailable"
+	var shade, background uint32 = warningColor, warningSurface
 	switch status.State {
+	case pares.SSHListening:
+		title = "SSH is listening"
+		shade, background = successColor, successSurface
+		s.configureAction.Hide()
 	case pares.SSHMissing:
+		title = "OpenSSH Server is missing"
 		s.configure.SetText("Install OpenSSH")
 		s.configureAction.Show()
 	case pares.SSHDependency:
+		title = "rsync is missing"
 		s.configure.SetText("Install rsync")
 		s.configureAction.Show()
 	case pares.SSHInactive:
+		title = "SSH is stopped"
 		s.configure.SetText("Start SSH")
 		s.configureAction.Show()
 	default:
 		s.configureAction.Hide()
+	}
+	setText(s.sshTitle, title)
+	s.styleSSH(shade, background)
+	s.window.Content().Refresh()
+}
+
+func (s *setup) styleSSH(shade, background uint32) {
+	s.sshTile.FillColor = rgb(background)
+	s.sshTile.Refresh()
+	s.sshIconFrame.StrokeColor = rgb(shade)
+	s.sshIconFrame.Refresh()
+	for _, line := range s.sshIconLines {
+		line.StrokeColor = rgb(shade)
+		line.Refresh()
 	}
 }
 
@@ -254,7 +398,9 @@ func (s *setup) finishWork(update func()) {
 
 func (s *setup) checkSSH() {
 	s.startWork()
-	s.sshStatus.SetText("Checking SSH…")
+	setText(s.sshTitle, "Checking SSH…")
+	s.sshStatus.SetText("")
+	s.styleSSH(mutedText, controlSurface)
 	go func() {
 		status := pares.CheckSSH(s.ctx)
 		s.finishWork(func() { s.updateSSH(status) })

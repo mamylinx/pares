@@ -1,7 +1,10 @@
 package main
 
 import (
+	_ "embed"
+	"image"
 	"image/color"
+	"math"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -11,229 +14,271 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+//go:embed assets/pares.png
+var logoPNG []byte
+
+var paresLogo = fyne.NewStaticResource("pares.png", logoPNG)
+
 const (
-	surfaceContainer fyne.ThemeColorName = "materialSurfaceContainer"
-	onSurfaceVariant fyne.ThemeColorName = "materialOnSurfaceVariant"
+	pageBackground = 0x111114
+	cardBackground = 0x1b1b20
+	controlSurface = 0x26262d
+	outlineColor   = 0x2b2b2f
+	textColor      = 0xf2f2f5
+	secondaryText  = 0xaaaab6
+	mutedText      = 0x9494a1
+	accentColor    = 0xbbaaff
+	folderSurface  = 0x343143
+	successColor   = 0x55d88b
+	successSurface = 0x253830
+	warningColor   = 0xf0c682
+	warningSurface = 0x40362a
 )
 
 type materialTheme struct{ fyne.Theme }
 
-func (t materialTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	var light, dark uint32
+func (t materialTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color.Color {
 	switch name {
 	case theme.ColorNameBackground:
-		light, dark = 0xFFFBFE, 0x141218
+		return rgb(pageBackground)
 	case theme.ColorNameForeground:
-		light, dark = 0x1D1B20, 0xE6E0E9
-	case onSurfaceVariant, theme.ColorNamePlaceHolder:
-		light, dark = 0x49454F, 0xCAC4D0
+		return rgb(textColor)
+	case theme.ColorNamePlaceHolder, theme.ColorNameDisabled:
+		return rgb(mutedText)
 	case theme.ColorNamePrimary, theme.ColorNameHyperlink:
-		light, dark = 0x6750A4, 0xD0BCFF
+		return rgb(accentColor)
 	case theme.ColorNameForegroundOnPrimary:
-		light, dark = 0xFFFFFF, 0x381E72
-	case theme.ColorNameButton:
-		light, dark = 0xE8DEF8, 0x4A4458
-	case theme.ColorNameInputBackground:
-		light, dark = 0xF3EDF7, 0x2B2930
+		return rgb(0x241b3d)
+	case theme.ColorNameButton, theme.ColorNameDisabledButton, theme.ColorNameInputBackground, theme.ColorNameOverlayBackground:
+		return rgb(controlSurface)
 	case theme.ColorNameInputBorder:
-		light, dark = 0x79747E, 0x938F99
+		return color.Transparent
 	case theme.ColorNameSeparator:
-		light, dark = 0xCAC4D0, 0x49454F
-	case theme.ColorNameError:
-		light, dark = 0xBA1A1A, 0xFFB4AB
-	case theme.ColorNameForegroundOnError:
-		light, dark = 0xFFFFFF, 0x690005
-	case theme.ColorNameSelection:
-		light, dark = 0xEADDFF, 0x4F378B
-	case surfaceContainer, theme.ColorNameHeaderBackground, theme.ColorNameMenuBackground:
-		light, dark = 0xF3EDF7, 0x211F26
-	case theme.ColorNameOverlayBackground:
-		light, dark = 0xECE6F0, 0x2B2930
-	case theme.ColorNameDisabled:
-		light, dark = 0x615C65, 0xAAA4AD
-	case theme.ColorNameDisabledButton:
-		light, dark = 0xE7E0E9, 0x39353D
+		return rgb(outlineColor)
+	case theme.ColorNameHeaderBackground, theme.ColorNameMenuBackground:
+		return rgb(cardBackground)
 	case theme.ColorNameHover:
-		return stateLayer(variant, 20)
+		return color.NRGBA{R: 242, G: 242, B: 245, A: 18}
 	case theme.ColorNameFocus, theme.ColorNamePressed:
-		return stateLayer(variant, 31)
+		return color.NRGBA{R: 187, G: 170, B: 255, A: 60}
 	default:
-		return t.Theme.Color(name, variant)
+		return t.Theme.Color(name, theme.VariantDark)
 	}
-	if variant == theme.VariantDark {
-		light = dark
-	}
-	return color.NRGBA{R: uint8(light >> 16), G: uint8(light >> 8), B: uint8(light), A: 255}
-}
-
-func stateLayer(variant fyne.ThemeVariant, opacity uint8) color.Color {
-	if variant == theme.VariantDark {
-		return color.NRGBA{R: 230, G: 224, B: 233, A: opacity}
-	}
-	return color.NRGBA{R: 29, G: 27, B: 32, A: opacity}
 }
 
 func (t materialTheme) Size(name fyne.ThemeSizeName) float32 {
 	switch name {
 	case theme.SizeNameText:
+		return 15
+	case theme.SizeNameInnerPadding, theme.SizeNameInputRadius:
 		return 14
-	case theme.SizeNameHeadingText:
-		return 32
-	case theme.SizeNameSubHeadingText:
-		return 20
-	case theme.SizeNameCaptionText:
-		return 12
-	case theme.SizeNameInnerPadding:
-		return 10
+	default:
+		return t.Theme.Size(name)
+	}
+}
+
+func rgb(value uint32) color.Color {
+	return color.NRGBA{R: uint8(value >> 16), G: uint8(value >> 8), B: uint8(value), A: 255}
+}
+
+type buttonTheme struct {
+	fyne.Theme
+	strong bool
+}
+
+func (t buttonTheme) Font(style fyne.TextStyle) fyne.Resource {
+	style.Bold = t.strong
+	return t.Theme.Font(style)
+}
+
+func (t buttonTheme) Size(name fyne.ThemeSizeName) float32 {
+	switch name {
 	case theme.SizeNameInputRadius:
-		return 4
-	case theme.SizeNameSelectionRadius:
+		return 24
+	case theme.SizeNameInnerPadding:
+		return 12
+	case theme.SizeNamePadding:
 		return 8
 	default:
 		return t.Theme.Size(name)
 	}
 }
 
-type buttonTheme struct{ fyne.Theme }
+func pill(button *widget.Button, width, height float32) fyne.CanvasObject {
+	styled := container.NewThemeOverride(button, buttonTheme{
+		Theme: fyne.CurrentApp().Settings().Theme(), strong: button.Importance == widget.HighImportance,
+	})
+	return sized(width, height, styled)
+}
 
-func (t buttonTheme) Size(name fyne.ThemeSizeName) float32 {
+type transparentInputTheme struct{ fyne.Theme }
+
+func (t transparentInputTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameInputBackground {
+		return color.Transparent
+	}
+	return t.Theme.Color(name, variant)
+}
+
+type labelTheme struct {
+	fyne.Theme
+	shade uint32
+}
+
+func (t labelTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return rgb(t.shade)
+	}
+	return t.Theme.Color(name, variant)
+}
+
+func (t labelTheme) Size(name fyne.ThemeSizeName) float32 {
 	switch name {
-	case theme.SizeNameInputRadius:
-		return 20
 	case theme.SizeNameInnerPadding:
-		return 12
+		return 0
+	case theme.SizeNameText:
+		return 14
 	default:
 		return t.Theme.Size(name)
 	}
 }
 
-func pill(button *widget.Button) fyne.CanvasObject {
-	return container.NewThemeOverride(button, buttonTheme{Theme: fyne.CurrentApp().Settings().Theme()})
+func compactLabel(label *widget.Label, shade uint32) fyne.CanvasObject {
+	return container.NewThemeOverride(label, labelTheme{Theme: fyne.CurrentApp().Settings().Theme(), shade: shade})
 }
 
-func heading(text string, size fyne.ThemeSizeName) *widget.RichText {
-	return widget.NewRichText(&widget.TextSegment{
-		Text: text, Style: widget.RichTextStyle{SizeName: size},
+func textLabel(text string, size float32, shade uint32, bold bool) *canvas.Text {
+	label := canvas.NewText(text, rgb(shade))
+	label.TextSize = size
+	label.TextStyle.Bold = bold
+	return label
+}
+
+func setText(label *canvas.Text, text string) {
+	label.Text = text
+	label.Refresh()
+}
+
+func sized(width, height float32, content fyne.CanvasObject) *fyne.Container {
+	minimum := canvas.NewRectangle(color.Transparent)
+	minimum.SetMinSize(fyne.NewSize(width, height))
+	return container.NewStack(minimum, content)
+}
+
+func inset(content fyne.CanvasObject, top, bottom, left, right float32) *fyne.Container {
+	return container.New(layout.NewCustomPaddedLayout(top, bottom, left, right), content)
+}
+
+func column(gap float32, objects ...fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedVBoxLayout(gap), objects...)
+}
+
+func row(gap float32, objects ...fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedHBoxLayout(gap), objects...)
+}
+
+func rounded(fill uint32, radius float32, bordered bool) *canvas.Rectangle {
+	back := canvas.NewRectangle(rgb(fill))
+	back.CornerRadius = radius
+	if bordered {
+		back.StrokeColor = rgb(outlineColor)
+		back.StrokeWidth = 1
+	}
+	return back
+}
+
+func cardShadow(radius float64) fyne.CanvasObject {
+	const spread, blur, drop = 20, 16, 4
+	var shadow *canvas.Raster
+	shadow = canvas.NewRaster(func(width, height int) image.Image {
+		mask := image.NewNRGBA(image.Rect(0, 0, width, height))
+		size := shadow.Size()
+		halfWidth, halfHeight := float64(size.Width)/2, float64(size.Height)/2
+		xScale, yScale := float64(size.Width)/float64(width), float64(size.Height)/float64(height)
+		for y := range height {
+			dy := max(0, math.Abs((float64(y)+0.5)*yScale-halfHeight-drop)-(halfHeight-spread-radius))
+			for x := range width {
+				dx := max(0, math.Abs((float64(x)+0.5)*xScale-halfWidth)-(halfWidth-spread-radius))
+				distance := max(0, math.Hypot(dx, dy)-radius)
+				fade := max(0, 1-distance/blur)
+				mask.Pix[mask.PixOffset(x, y)+3] = uint8(180 * fade * fade)
+			}
+		}
+		return mask
 	})
+	return inset(shadow, -spread, -spread, -spread, -spread)
 }
 
-type outlinedEntryTheme struct{ fyne.Theme }
+func section(title string, content fyne.CanvasObject) fyne.CanvasObject {
+	label := inset(textLabel(title, 14, secondaryText, true), 0, 0, 6, 0)
+	return column(9, label, container.NewStack(rounded(cardBackground, 20, true), content))
+}
 
-func (t outlinedEntryTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameInputBackground {
-		name = surfaceContainer
+func divider() fyne.CanvasObject {
+	line := canvas.NewRectangle(rgb(outlineColor))
+	line.SetMinSize(fyne.NewSize(0, 1))
+	return line
+}
+
+func badge(content fyne.CanvasObject, fill uint32, height, padding float32, bordered bool) fyne.CanvasObject {
+	center := container.NewCenter(inset(content, 0, 0, padding, padding))
+	return sized(0, height, container.NewStack(rounded(fill, height/2, bordered), center))
+}
+
+func graphic(width, height float32, objects ...fyne.CanvasObject) fyne.CanvasObject {
+	return sized(width, height, container.NewWithoutLayout(objects...))
+}
+
+func stroke(shade color.Color, x1, y1, x2, y2 float32) *canvas.Line {
+	line := canvas.NewLine(shade)
+	line.StrokeWidth = 1.65
+	line.Position1 = fyne.NewPos(x1, y1)
+	line.Position2 = fyne.NewPos(x2, y2)
+	return line
+}
+
+func symbolTile(back *canvas.Rectangle, size float32, symbol fyne.CanvasObject) fyne.CanvasObject {
+	return sized(size, size, container.NewStack(back, container.NewCenter(symbol)))
+}
+
+func folderSymbol() fyne.CanvasObject {
+	shade := rgb(accentColor)
+	body := canvas.NewRectangle(color.Transparent)
+	body.StrokeColor, body.StrokeWidth, body.CornerRadius = shade, 1.65, 2.5
+	body.Move(fyne.NewPos(2, 6))
+	body.Resize(fyne.NewSize(16, 11.5))
+	tab := canvas.NewRectangle(rgb(folderSurface))
+	tab.Move(fyne.NewPos(3, 5))
+	tab.Resize(fyne.NewSize(5, 2))
+	return graphic(20, 20, body, tab,
+		stroke(shade, 2.5, 6, 3.5, 3.5),
+		stroke(shade, 3.5, 3.5, 7.5, 3.5),
+		stroke(shade, 7.5, 3.5, 9.5, 6))
+}
+
+func terminalSymbol() (*canvas.Rectangle, *canvas.Rectangle, []*canvas.Line, fyne.CanvasObject) {
+	back := rounded(successSurface, 14, false)
+	frame := canvas.NewRectangle(color.Transparent)
+	frame.StrokeColor, frame.StrokeWidth, frame.CornerRadius = rgb(successColor), 1.65, 2.5
+	frame.Move(fyne.NewPos(2, 3))
+	frame.Resize(fyne.NewSize(16, 14))
+	lines := []*canvas.Line{
+		stroke(rgb(successColor), 5.5, 7, 8.5, 10),
+		stroke(rgb(successColor), 8.5, 10, 5.5, 13),
+		stroke(rgb(successColor), 10, 13, 14, 13),
 	}
-	return t.Theme.Color(name, variant)
+	tile := symbolTile(back, 44, graphic(20, 20, frame, lines[0], lines[1], lines[2]))
+	return back, frame, lines, tile
 }
 
-type outlinedField struct {
-	widget.BaseWidget
-	entry  *widget.Entry
-	label  string
-	action fyne.CanvasObject
-}
-
-func outlineEntry(entry *widget.Entry, label string, action fyne.CanvasObject) *outlinedField {
-	field := &outlinedField{entry: entry, label: label, action: action}
-	field.ExtendBaseWidget(field)
-	return field
-}
-
-func (f *outlinedField) CreateRenderer() fyne.WidgetRenderer {
-	entry := container.NewThemeOverride(f.entry, outlinedEntryTheme{Theme: f.Theme()})
-	background := canvas.NewRectangle(color.Transparent)
-	label := canvas.NewText(f.label, color.Transparent)
-	content := container.New(
-		outlinedFieldLayout{},
-		entry,
-		background,
-		label,
-		f.action,
-	)
-	renderer := &outlinedFieldRenderer{
-		WidgetRenderer: widget.NewSimpleRenderer(content),
-		background:     background,
-		label:          label,
-	}
-	renderer.Refresh()
-	return renderer
-}
-
-type outlinedFieldRenderer struct {
-	fyne.WidgetRenderer
-	background *canvas.Rectangle
-	label      *canvas.Text
-}
-
-func (r *outlinedFieldRenderer) Refresh() {
-	r.background.FillColor = theme.Color(surfaceContainer)
-	r.label.Color = theme.Color(onSurfaceVariant)
-	r.label.TextSize = theme.Size(theme.SizeNameCaptionText)
-	r.WidgetRenderer.Refresh()
-}
-
-type outlinedFieldLayout struct{}
-
-const (
-	outlinedLabelInset   = 12
-	outlinedLabelPadding = 4
-)
-
-func (outlinedFieldLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	entry, background, label, action := objects[0], objects[1], objects[2], objects[3]
-	caption := label.MinSize()
-	top := caption.Height / 2
-	height := size.Height - top
-	actionWidth := action.MinSize().Width
-	entryWidth := size.Width - actionWidth - theme.Padding()
-	entry.Move(fyne.NewPos(0, top))
-	entry.Resize(fyne.NewSize(entryWidth, height))
-	action.Move(fyne.NewPos(size.Width-actionWidth, top))
-	action.Resize(fyne.NewSize(actionWidth, height))
-	// Cover the top stroke with the card surface behind the caption.
-	background.Move(fyne.NewPos(outlinedLabelInset-outlinedLabelPadding, 0))
-	background.Resize(caption.AddWidthHeight(2*outlinedLabelPadding, 0))
-	label.Move(fyne.NewPos(outlinedLabelInset, 0))
-	label.Resize(caption)
-}
-
-func (outlinedFieldLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	entry := objects[0].MinSize()
-	caption := objects[2].MinSize()
-	action := objects[3].MinSize()
-	entryWidth := max(entry.Width, caption.Width+2*outlinedLabelInset)
-	return fyne.NewSize(
-		entryWidth+theme.Padding()+action.Width,
-		max(entry.Height, action.Height)+caption.Height/2,
-	)
-}
-
-type surface struct {
-	widget.BaseWidget
-	content fyne.CanvasObject
-}
-
-func panel(content fyne.CanvasObject) *surface {
-	card := &surface{content: container.New(layout.NewCustomPaddedLayout(14, 14, 20, 20), content)}
-	card.ExtendBaseWidget(card)
-	return card
-}
-
-func (s *surface) CreateRenderer() fyne.WidgetRenderer {
-	background := canvas.NewRectangle(color.Transparent)
-	background.CornerRadius = 16
-	content := container.NewStack(background, s.content)
-	renderer := &surfaceRenderer{WidgetRenderer: widget.NewSimpleRenderer(content), background: background}
-	renderer.Refresh()
-	return renderer
-}
-
-type surfaceRenderer struct {
-	fyne.WidgetRenderer
-	background *canvas.Rectangle
-}
-
-func (r *surfaceRenderer) Refresh() {
-	r.background.FillColor = theme.Color(surfaceContainer)
-	r.WidgetRenderer.Refresh()
+func keySymbol() fyne.CanvasObject {
+	shade := rgb(mutedText)
+	ring := canvas.NewCircle(color.Transparent)
+	ring.StrokeColor, ring.StrokeWidth = shade, 1.65
+	ring.Move(fyne.NewPos(2, 10))
+	ring.Resize(fyne.NewSize(7, 7))
+	return graphic(20, 20, ring,
+		stroke(shade, 8, 11, 17, 2),
+		stroke(shade, 14, 5, 17, 8),
+		stroke(shade, 11.5, 7.5, 14, 10))
 }

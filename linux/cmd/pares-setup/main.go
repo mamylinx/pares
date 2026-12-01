@@ -31,9 +31,10 @@ func main() {
 
 	application := app.NewWithID("com.pares.setup")
 	application.Settings().SetTheme(materialTheme{Theme: theme.DefaultTheme()})
+	application.SetIcon(paresLogo)
 	window := application.NewWindow("Pares Setup")
 	setup := newSetup(window, store)
-	window.Resize(fyne.NewSize(720, 728))
+	window.Resize(fyne.NewSize(720, 884))
 	window.CenterOnScreen()
 	window.Show()
 	setup.checkSSH()

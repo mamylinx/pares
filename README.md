@@ -38,7 +38,7 @@ After installing, open **Pares Setup** from your application menu.
 
 1. **On Linux**, choose the folder you want to sync. Click **Check SSH**. If Pares offers **Install OpenSSH** or **Start SSH**, follow the prompt.
 2. **On Android**, open **Setup**, allow storage and location access, and choose a folder. The default is `Documents/pares`. Tap **Generate shared-folder key**.
-3. **On Linux**, paste the phone’s public key into Pares Setup and click **Install phone key**. Then click **Copy SSH host key** to copy the computer’s public key.
+3. **On Linux**, paste the phone’s public key into Pares Setup and click **Install key**. Then click **Copy host key** to copy the computer’s public key.
 4. **On Android**, paste the computer’s key into **Host public key** and enter your Linux username and SSH port. Fill in **Host or IP** if it’s empty. If you run a custom SSH service, use that service’s public host key.
 5. Tap **Verify shared folder**, then **Activate pairing**. You can close Pares Setup on Linux. Open the Android app or tap **Sync now** to sync.
 
