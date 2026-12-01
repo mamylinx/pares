@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.pares.app.sync.RunRecord
 import com.pares.app.sync.SyncOutcome
+import com.pares.app.sync.SyncStatus
 import com.pares.app.sync.UiSyncState
 import com.pares.app.sync.WIFI_UNAVAILABLE
 import com.pares.app.workspace.WorkspaceFilesystem
@@ -163,11 +164,11 @@ private fun SyncStatusCard(state: UiSyncState, onSync: () -> Unit, onSetup: () -
     val scheme = MaterialTheme.colorScheme
     val palette = LocalSyncPalette.current
     val configured = state.pairing.isConfigured
-    val message = state.statusMessage
-    val reason = message.removePrefix("Blocked: ")
-    val waitingForWifi = !state.isRunning && configured && reason == WIFI_UNAVAILABLE
-    val warned = waitingForWifi || (configured && !state.isRunning && message.startsWith("Blocked: "))
-    val synced = configured && !state.isRunning && message == "Shared folder is synced"
+    val status = state.workspace.status
+    val blocked = status as? SyncStatus.Blocked
+    val waitingForWifi = !state.isRunning && configured && blocked?.reason == WIFI_UNAVAILABLE
+    val warned = waitingForWifi || (configured && !state.isRunning && blocked != null)
+    val synced = configured && !state.isRunning && status is SyncStatus.Synced
     val container = when {
         warned -> scheme.tertiaryContainer
         synced -> palette.successContainer
@@ -231,9 +232,11 @@ private fun SyncStatusCard(state: UiSyncState, onSync: () -> Unit, onSetup: () -
                     Text(
                         when {
                             !configured -> "Pair your phone with the Linux workstation to sync a shared folder."
-                            message == "Idle" -> "Your phone is paired with your workstation."
-                            state.isRunning && message.startsWith("Checking prerequisites") -> "Checking the network and shared folder."
-                            else -> reason
+                            status is SyncStatus.Idle -> "Your phone is paired with your workstation."
+                            status is SyncStatus.Preparing -> "Checking the network and shared folder."
+                            status is SyncStatus.Blocked -> status.reason
+                            status is SyncStatus.Failed -> status.message
+                            else -> status.displayMessage
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )

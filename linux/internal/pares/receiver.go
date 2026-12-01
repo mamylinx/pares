@@ -75,9 +75,6 @@ func Pair(store Store, sessionID string, in io.Reader, out io.Writer) error {
 }
 
 func pairWithHostKey(store Store, sessionID string, in io.Reader, out io.Writer, hostKeyFn func() (string, error)) error {
-	if os.Geteuid() == 0 {
-		return errors.New("run Pares as your regular Linux user")
-	}
 	if !tempSessionID.MatchString(sessionID) {
 		return fmt.Errorf("invalid pairing session %q", sessionID)
 	}
@@ -109,7 +106,7 @@ func pairWithHostKey(store Store, sessionID string, in io.Reader, out io.Writer,
 }
 
 func Receive(store Store, fingerprint, command string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if os.Geteuid() == 0 || !keyID.MatchString(fingerprint) || (command != controlCommand && command != rsyncCommand) {
+	if !keyID.MatchString(fingerprint) || (command != controlCommand && command != rsyncCommand) {
 		return errors.New("invalid workspace session")
 	}
 	var settings Settings
@@ -166,6 +163,27 @@ func (w workspace) readControl(stdin io.Reader) (response, error) {
 	return w.control(req)
 }
 
+// batch holds the paths that belong to one transfer staged under the workspace.
+type batch struct {
+	path    string
+	details string
+	stage   string
+	backup  string
+}
+
+func (w workspace) newBatch(id string) (batch, error) {
+	if !batchID.MatchString(id) {
+		return batch{}, errors.New("invalid operation ID")
+	}
+	path := filepath.Join(w.batches, id)
+	return batch{
+		path:    path,
+		details: filepath.Join(path, "operation.json"),
+		stage:   filepath.Join(path, "transfer", "item"),
+		backup:  filepath.Join(w.recovery, id),
+	}, nil
+}
+
 func (w workspace) control(req request) (response, error) {
 	switch req.Action {
 	case "hello":
@@ -189,36 +207,33 @@ func (w workspace) control(req request) (response, error) {
 		return response{"root": w.identity, "value": nullable(value)}, err
 	}
 
-	if !batchID.MatchString(req.ID) {
-		return nil, errors.New("invalid operation ID")
+	b, err := w.newBatch(req.ID)
+	if err != nil {
+		return nil, err
 	}
-	batch := filepath.Join(w.batches, req.ID)
-	details := filepath.Join(batch, "operation.json")
-	stage := filepath.Join(batch, "transfer", "item")
-	backup := filepath.Join(w.recovery, req.ID)
 
 	switch req.Action {
 	case "probe":
-		if err := w.checkCapacity(batch, false); err != nil {
+		if err := w.checkCapacity(b.path, false); err != nil {
 			return nil, err
 		}
-		if err := privateDirectory(filepath.Dir(stage)); err != nil {
+		if err := privateDirectory(filepath.Dir(b.stage)); err != nil {
 			return nil, err
 		}
-		return nil, save(details, operation{Kind: "probe"})
+		return nil, save(b.details, operation{Kind: "probe"})
 	case "read", "write", "remove":
-		return w.prepare(req, batch, details, stage)
+		return w.prepare(req, b)
 	}
 
 	var record operation
-	err := readJSON(details, &record)
+	readErr := readJSON(b.details, &record)
 	switch req.Action {
 	case "finish", "cancel":
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(readErr, os.ErrNotExist) {
 			return nil, nil
 		}
-		if err != nil {
-			return nil, err
+		if readErr != nil {
+			return nil, readErr
 		}
 		if req.Action == "finish" && record.Kind != "read" && record.Kind != "probe" && !record.Committed {
 			return nil, errors.New("operation still needs recovery")
@@ -228,32 +243,32 @@ func (w workspace) control(req request) (response, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, err := stat(backup); err == nil {
-				if err := restoreBackup(backup, target, w.device); err != nil {
+			if _, err := stat(b.backup); err == nil {
+				if err := restoreBackup(b.backup, target, w.device); err != nil {
 					return nil, err
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}
-		return nil, w.removeBatch(batch)
+		return nil, w.removeBatch(b.path)
 	case "probe_commit":
-		if err != nil {
-			return nil, err
+		if readErr != nil {
+			return nil, readErr
 		}
 		if record.Kind != "probe" || record.Path != "" || record.Before != nil || record.After != nil || record.Committed {
 			return nil, errors.New("invalid verification batch")
 		}
 		expected := fmt.Sprintf("f:%x", sha256.Sum256([]byte(probePayload)))
-		if err := expect(stage, expected, w.device, "workspace probe payload did not verify"); err != nil {
+		if err := expect(b.stage, expected, w.device, "workspace probe payload did not verify"); err != nil {
 			return nil, err
 		}
-		return nil, save(details, operation{Kind: "read"})
+		return nil, save(b.details, operation{Kind: "read"})
 	case "commit":
-		if err != nil {
-			return nil, err
+		if readErr != nil {
+			return nil, readErr
 		}
-		return w.commit(record, details, stage, backup)
+		return w.commit(record, b)
 	default:
 		return nil, errors.New("unsupported workspace operation")
 	}
@@ -287,7 +302,9 @@ func (w workspace) removeBatch(path string) error {
 	return syncDirectory(w.batches)
 }
 
-func (w workspace) prepare(req request, batch, details, stage string) (response, error) {
+// validatePrepare checks the item fingerprints shared by read, write, and
+// remove requests before any filesystem work happens.
+func validatePrepare(req request) (*string, error) {
 	var before *string
 	if err := json.Unmarshal(req.Before, &before); err != nil ||
 		!validIdentity(before, req.Action == "write") || !validIdentity(req.After, req.Action != "write") {
@@ -296,13 +313,21 @@ func (w workspace) prepare(req request, batch, details, stage string) (response,
 	if req.Action != "write" && req.After != nil {
 		return nil, errors.New("this operation does not accept a replacement")
 	}
+	return before, nil
+}
+
+func (w workspace) prepare(req request, b batch) (response, error) {
+	before, err := validatePrepare(req)
+	if err != nil {
+		return nil, err
+	}
 	target, err := pathUnder(w.root, req.Path, w.device)
 	if err != nil {
 		return nil, err
 	}
 	record := operation{Kind: req.Action, Path: req.Path, Before: before, After: req.After}
 	var saved operation
-	if err := readJSON(details, &saved); err == nil {
+	if err := readJSON(b.details, &saved); err == nil {
 		if saved.Kind != record.Kind || saved.Path != record.Path ||
 			fingerprint(saved.Before) != fingerprint(before) || fingerprint(saved.After) != fingerprint(req.After) {
 			return nil, errors.New("operation parameters changed")
@@ -311,7 +336,7 @@ func (w workspace) prepare(req request, batch, details, stage string) (response,
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := w.checkCapacity(batch, true); err != nil {
+	if err := w.checkCapacity(b.path, true); err != nil {
 		return nil, err
 	}
 	if err := expect(target, fingerprint(before), w.device, "workspace item changed; review it again"); err != nil {
@@ -324,28 +349,28 @@ func (w workspace) prepare(req request, batch, details, stage string) (response,
 	if uint64(fs.Bavail)*uint64(fs.Bsize) < 50*1024*1024 {
 		return nil, errors.New("insufficient workspace storage")
 	}
-	if err := privateDirectory(filepath.Dir(stage)); err != nil {
+	if err := privateDirectory(filepath.Dir(b.stage)); err != nil {
 		return nil, err
 	}
 	if req.Action == "read" {
-		staged, err := observed(stage, w.device)
+		staged, err := observed(b.stage, w.device)
 		if err != nil {
 			return nil, err
 		}
 		if staged != fingerprint(before) {
-			if err := os.RemoveAll(stage); err != nil {
+			if err := os.RemoveAll(b.stage); err != nil {
 				return nil, err
 			}
-			if err := copySnapshot(target, stage, fingerprint(before), w.device); err != nil {
+			if err := copySnapshot(target, b.stage, fingerprint(before), w.device); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return nil, save(details, record)
+	return nil, save(b.details, record)
 }
 
-func (w workspace) checkCapacity(batch string, allowExisting bool) error {
-	if _, err := stat(batch); err == nil {
+func (w workspace) checkCapacity(path string, allowExisting bool) error {
+	if _, err := stat(path); err == nil {
 		if allowExisting {
 			return nil
 		}
@@ -363,7 +388,7 @@ func (w workspace) checkCapacity(batch string, allowExisting bool) error {
 	return nil
 }
 
-func (w workspace) commit(record operation, details, stage, backup string) (response, error) {
+func (w workspace) commit(record operation, b batch) (response, error) {
 	if record.Kind != "write" && record.Kind != "remove" {
 		return nil, errors.New("read stages cannot publish")
 	}
@@ -374,15 +399,15 @@ func (w workspace) commit(record operation, details, stage, backup string) (resp
 	before, after := fingerprint(record.Before), fingerprint(record.After)
 	if !record.Committed {
 		if before != "" {
-			if err := save(backup+".json", record); err != nil {
+			if err := save(b.backup+".json", record); err != nil {
 				return nil, err
 			}
 		}
-		if err := publication(target, stage, backup, before, after, w.device); err != nil {
+		if err := publication(target, b.stage, b.backup, before, after, w.device); err != nil {
 			return nil, err
 		}
 		record.Committed = true
-		if err := save(details, record); err != nil {
+		if err := save(b.details, record); err != nil {
 			return nil, err
 		}
 	}
@@ -476,7 +501,11 @@ func (w workspace) daemon(stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	cmd := exec.Command("/usr/bin/rsync", "--server", "--daemon", "--config="+file.Name(), ".")
+	rsync, err := exec.LookPath("rsync")
+	if err != nil {
+		return errors.New("rsync is not installed")
+	}
+	cmd := exec.Command(rsync, "--server", "--daemon", "--config="+file.Name(), ".")
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	return cmd.Run()

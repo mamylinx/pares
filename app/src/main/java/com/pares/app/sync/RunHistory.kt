@@ -1,20 +1,38 @@
 package com.pares.app.sync
 
+import android.util.AtomicFile
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal class RunHistory(private val filesDir: File, private val fileLock: Any) {
+internal class RunHistory(filesDir: File) {
     companion object {
         private const val RUN_LOG_FILE = "run_log.json"
         private const val MAX_RUN_RECORDS = 10
     }
 
-    fun readRunLog(): RunLogState {
-        val file = File(filesDir, RUN_LOG_FILE)
-        if (!file.exists()) return RunLogState()
+    private val lock = Any()
+    private val file = AtomicFile(File(filesDir, RUN_LOG_FILE))
+
+    fun readRunLog(): RunLogState = synchronized(lock) { readLocked() }
+
+    fun upsertRunRecord(record: RunRecord): RunLogState = mutate { current ->
+        val filtered = current.runs.filterNot { it.runId == record.runId }
+        current.copy(runs = (listOf(record) + filtered).take(MAX_RUN_RECORDS))
+    }
+
+    /** Atomically read-modify-write the log. Writes only when [transform] changes it. */
+    fun mutate(transform: (RunLogState) -> RunLogState): RunLogState = synchronized(lock) {
+        val current = readLocked()
+        val updated = transform(current)
+        if (updated != current) writeLocked(updated)
+        updated
+    }
+
+    private fun readLocked(): RunLogState {
+        if (!file.baseFile.isFile) return RunLogState()
         return runCatching {
-            val json = JSONObject(file.readText())
+            val json = JSONObject(file.readFully().decodeToString())
             val arr = json.optJSONArray("runs") ?: JSONArray()
             val runs = buildList {
                 for (i in 0 until arr.length()) {
@@ -39,16 +57,7 @@ internal class RunHistory(private val filesDir: File, private val fileLock: Any)
         }.getOrDefault(RunLogState())
     }
 
-    fun upsertRunRecord(record: RunRecord): RunLogState = synchronized(fileLock) {
-        val current = readRunLog()
-        val filtered = current.runs.filterNot { it.runId == record.runId }
-        val updatedRuns = (listOf(record) + filtered).take(MAX_RUN_RECORDS)
-        val updated = current.copy(runs = updatedRuns)
-        writeRunLog(updated)
-        updated
-    }
-
-    fun writeRunLog(state: RunLogState) {
+    private fun writeLocked(state: RunLogState) {
         val arr = JSONArray()
         state.runs.forEach { r ->
             arr.put(
@@ -64,9 +73,14 @@ internal class RunHistory(private val filesDir: File, private val fileLock: Any)
                 },
             )
         }
-        val json = JSONObject().apply {
-            put("runs", arr)
+        val json = JSONObject().apply { put("runs", arr) }
+        val stream = file.startWrite()
+        try {
+            stream.write(json.toString(2).toByteArray())
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            throw error
         }
-        File(filesDir, RUN_LOG_FILE).writeText(json.toString(2))
     }
 }

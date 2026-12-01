@@ -22,9 +22,6 @@ func androidKey(t *testing.T) string {
 }
 
 func TestPairingRetainsExistingSettingsAndUnmanagedKeys(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("pairing requires a regular Linux user")
-	}
 	store, settings, _ := testWorkspace(t)
 	folder, err := store.SelectFolder(settings.Root)
 	if err != nil || folder != settings.Root || store.SelectedFolder() != folder {
@@ -110,9 +107,6 @@ func TestSSHPortDetection(t *testing.T) {
 }
 
 func TestTempPairingLifecycleAndLimitIndependence(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("pairing requires a regular Linux user")
-	}
 	store, settings, _ := testWorkspace(t)
 	folder, err := store.SelectFolder(settings.Root)
 	if err != nil {

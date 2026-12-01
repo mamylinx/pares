@@ -1,10 +1,18 @@
 package com.pares.app.workspace
 
 import com.pares.app.model.PairingConfig
+import com.pares.app.sync.ProcessRunner
 import java.io.File
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import org.json.JSONObject
+
+/**
+ * A failed SSH/rsync invocation. [connectionFailure] is true when the host
+ * looks unreachable or changed, which lets the sync session try re-discovery.
+ */
+internal class WorkspaceTransportException(
+    message: String,
+    val connectionFailure: Boolean,
+) : IllegalStateException(message)
 
 internal class WorkspaceSshTransport(
     private val config: PairingConfig,
@@ -13,6 +21,20 @@ internal class WorkspaceSshTransport(
     private val sshHome: File,
     private val wifiLost: () -> Boolean,
 ) {
+    private companion object {
+        val CONNECTION_HINTS = listOf(
+            "connect failed",
+            "connection refused",
+            "connection reset",
+            "connection closed",
+            "broken pipe",
+            "timed out",
+            "no route to host",
+            "unreachable",
+        )
+    }
+
+    private val runner = ProcessRunner()
     private val transport = listOf(
         ssh.absolutePath, "-o", "BatchMode=yes", "-i", config.inboxKeyPath,
         "-p", config.port.toString(), "-l", config.inboxUser,
@@ -32,53 +54,34 @@ internal class WorkspaceSshTransport(
     }
 
     private fun command(args: List<String>, input: String? = null): String {
-        check(!wifiLost()) { "Wi-Fi disconnected" }
-        val process = ProcessBuilder(args).apply { environment()["HOME"] = sshHome.absolutePath }.start()
-        val stderr = StringBuilder()
-        val errors = thread(isDaemon = true) {
-            runCatching {
-                process.errorStream.bufferedReader().useLines { lines ->
-                    lines.forEach {
-                        stderr.appendLine(it)
-                        if (stderr.length > 1400) stderr.delete(0, stderr.length - 1400)
-                    }
-                }
-            }
+        if (wifiLost()) throw WorkspaceTransportException("Wi-Fi disconnected", connectionFailure = false)
+        val result = try {
+            runner.run(
+                command = args,
+                environment = mapOf("HOME" to sshHome.absolutePath),
+                input = input,
+                timeoutMs = 5 * 60 * 1000L,
+                maxStdoutBytes = 16 * 1024 * 1024,
+                maxStderrBytes = 1_400,
+                abort = {
+                    if (wifiLost()) throw WorkspaceTransportException("Wi-Fi disconnected", connectionFailure = false)
+                    false
+                },
+            )
+        } catch (error: WorkspaceTransportException) {
+            throw error
+        } catch (error: IllegalStateException) {
+            // ProcessRunner reports timeouts, stream failures, and aborts here.
+            throw WorkspaceTransportException(
+                error.message ?: "Workspace transport failed",
+                connectionFailure = true,
+            )
         }
-        val stdout = java.io.ByteArrayOutputStream()
-        val output = thread(isDaemon = true) {
-            runCatching {
-                process.inputStream.use { stream ->
-                    val bytes = ByteArray(8192)
-                    while (true) {
-                        val n = stream.read(bytes)
-                        if (n < 0) break
-                        if (stdout.size() + n > 16 * 1024 * 1024) {
-                            process.destroyForcibly()
-                            break
-                        }
-                        stdout.write(bytes, 0, n)
-                    }
-                }
-            }
+        if (result.exitCode != 0) {
+            val detail = result.stderr.trim().ifEmpty { "Workspace transport failed" }
+            val text = detail.lowercase()
+            throw WorkspaceTransportException(detail, connectionFailure = CONNECTION_HINTS.any { it in text })
         }
-        try {
-            if (input != null) process.outputStream.bufferedWriter().use { it.write(input) }
-            else process.outputStream.close()
-            val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5)
-            while (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
-                check(!wifiLost()) { "Wi-Fi disconnected" }
-                check(System.nanoTime() < deadline) { "Workspace operation timed out" }
-            }
-            output.join(2000)
-            errors.join(2000)
-            check(!output.isAlive && !errors.isAlive) { "Workspace command did not close its streams" }
-            check(process.exitValue() == 0) { stderr.toString().trim().ifEmpty { "Workspace transport failed" } }
-            return stdout.toString(Charsets.UTF_8.name())
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
-        }
+        return result.stdout
     }
 }

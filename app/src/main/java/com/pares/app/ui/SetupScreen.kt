@@ -132,8 +132,6 @@ internal fun SetupScreen(
                 if (switchesActiveFolder) {
                     if (state.workspaceRecoveryPending) {
                         SetupFeedback("Retry or stop the interrupted transfer before switching folders.")
-                    } else if (state.folderSwitchFeedback.isNotBlank()) {
-                        SetupFeedback(state.folderSwitchFeedback)
                     }
                 }
             }
@@ -165,11 +163,10 @@ internal fun SetupScreen(
                         onClick = onRestore,
                     ) { Text("Restore previous pairing") }
                 }
-                if (state.pairingFeedback.isNotBlank()) {
-                    SetupFeedback(state.pairingFeedback)
-                }
-                setup.feedback?.let { SetupFeedback(it) }
             }
+        }
+        if (state.setupFeedback.isNotBlank()) {
+            item("setup-feedback") { SetupFeedback(state.setupFeedback) }
         }
     }
 }

@@ -1,20 +1,14 @@
 package com.pares.app.sync
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
 import android.util.Log
 import com.pares.app.model.PairingConfig
-import com.pares.app.sync.PairingFiles.Companion.PAIRING_FILE
 import com.pares.app.sync.PairingFiles.Companion.PREVIOUS_PAIRING_FILE
 import com.pares.app.workspace.WorkspaceChoice
-import com.pares.app.workspace.WorkspaceFilesystem
+import com.pares.app.workspace.WorkspaceResolution
 import com.pares.app.workspace.WorkspaceReview
 import com.pares.app.workspace.WorkspaceSide
-import com.pares.app.workspace.WorkspaceTransfer
-import java.io.File
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,19 +25,22 @@ class SyncRunner(private val context: Context) {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeRun = AtomicBoolean(false)
-    private val fileLock = Any()
+    private val gate = OperationGate()
     private val files = PairingFiles(context.filesDir)
     private val binaries = NativeBinaries(context)
     private val wifi = WifiConnection(context)
     private val notifications = SyncNotifications(context)
-    private val history = RunHistory(context.filesDir, fileLock)
-    private val verification = WorkspaceVerification(context, files, binaries, wifi)
+    private val history = RunHistory(context.filesDir)
+    private val preflight = PreflightChecks(context, files)
+    private val verifier = PairingVerifier(context, files, binaries, wifi)
+    private val session = WorkspaceSyncSession(context, files, binaries, wifi, preflight, gate)
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<UiSyncState> = _state.asStateFlow()
 
-    internal val pairingCoordinator = PairingCoordinator(scope, _state, activeRun, fileLock, files, binaries, verification, context.cacheDir, wifi)
+    internal val pairingOperations: PairingOperations = PairingCoordinator(
+        _state, gate, files, binaries, verifier, context.cacheDir, wifi,
+    )
 
     init {
         notifications.ensureNotificationChannel()
@@ -53,20 +50,21 @@ class SyncRunner(private val context: Context) {
 
     private fun loadInitialState(): UiSyncState {
         val pairing = files.readPairing()
-        synchronized(fileLock) {
-            files.writeKnownHosts(pairing)
-        }
-        val runLog = history.readRunLog()
+        gate.locked { files.writeKnownHosts(pairing) }
         val pending = files.readPendingPairing()?.takeUnless { it.inboxKeyPath == pairing.inboxKeyPath }
         val workspaceState = files.loadWorkspaceState(pairing)
         return UiSyncState(
-            pairing = pairing,
-            pendingPairing = pending,
-            pendingPublicKey = pending?.let(files::readManagedPublicKey).orEmpty(),
-            hasPreviousPairing = files.readPairingRecord(PREVIOUS_PAIRING_FILE)?.isConfigured == true,
-            workspaceReviews = workspaceState?.reviews.orEmpty(),
-            workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
-            runLog = runLog,
+            connection = PairingUiState(
+                config = pairing,
+                pending = pending,
+                pendingPublicKey = pending?.let(files::readManagedPublicKey).orEmpty(),
+                hasPrevious = files.readPairingRecord(PREVIOUS_PAIRING_FILE)?.isConfigured == true,
+            ),
+            workspace = SyncUiState(
+                runLog = history.readRunLog(),
+                reviews = workspaceState?.reviews.orEmpty(),
+                recoveryPending = workspaceState?.pending?.isNotEmpty() == true,
+            ),
             notificationSuppressed = !notifications.canPostNotifications(),
         )
     }
@@ -77,11 +75,10 @@ class SyncRunner(private val context: Context) {
     }
 
     fun markUnfinishedRunsInterrupted() {
-        synchronized(fileLock) {
-            val current = history.readRunLog()
+        val now = System.currentTimeMillis()
+        val updated = history.mutate { current ->
             var changed = false
-            val now = System.currentTimeMillis()
-            val updatedRuns = current.runs.map { run ->
+            val runs = current.runs.map { run ->
                 if (run.endedAtEpochMs == null || run.outcome == null) {
                     changed = true
                     run.copy(
@@ -93,12 +90,9 @@ class SyncRunner(private val context: Context) {
                     run
                 }
             }
-            if (changed) {
-                val updatedLog = current.copy(runs = updatedRuns)
-                history.writeRunLog(updatedLog)
-                _state.update { it.copy(runLog = updatedLog) }
-            }
+            if (changed) current.copy(runs = runs) else current
         }
+        _state.update { it.copy(workspace = it.workspace.copy(runLog = updated)) }
     }
 
     fun discoverWorkstationIp(
@@ -107,36 +101,37 @@ class SyncRunner(private val context: Context) {
         hostKey: String,
         onFound: (String) -> Unit,
     ) {
-        synchronized(fileLock) {
-            if (_state.value.isDiscoveringHost || _state.value.isVerifyingPairing) return
+        val started = gate.locked {
+            if (_state.value.isDiscoveringHost || _state.value.isVerifyingPairing) return@locked false
             val validPort = port?.takeIf { it in 1..65535 }
             if (ssid.isBlank()) {
-                _state.update { it.copy(pairingFeedback = "Enter the Wi-Fi SSID first") }
-                return
+                _state.update { it.copy(connection = it.connection.copy(feedback = "Enter the Wi-Fi SSID first")) }
+                return@locked false
             }
             if (validPort == null) {
-                _state.update { it.copy(pairingFeedback = "Enter a valid SSH port") }
-                return
+                _state.update { it.copy(connection = it.connection.copy(feedback = "Enter a valid SSH port")) }
+                return@locked false
             }
             if (LanDiscovery.parseHostKeyTokens(hostKey) == null) {
-                _state.update { it.copy(pairingFeedback = "Paste the workstation SSH public host key first") }
-                return
+                _state.update {
+                    it.copy(connection = it.connection.copy(feedback = "Paste the workstation SSH public host key first"))
+                }
+                return@locked false
             }
-            _state.update { current ->
-                current.copy(
-                    isDiscoveringHost = true,
-                    pairingFeedback = "Scanning Wi-Fi for workstation…",
-                )
+            _state.update {
+                it.copy(connection = it.connection.copy(isDiscoveringHost = true, feedback = "Scanning Wi-Fi for workstation…"))
             }
+            true
         }
+        if (!started) return
+
         scope.launch {
             val result = runCatching {
                 val validPort = port ?: 22
-                val cm = context.getSystemService(ConnectivityManager::class.java)
+                val cm = wifi.connectivityManager()
                 val (network, observed) = wifi.probeOfficeWifiNetwork(cm, ssid.trim())
                 checkNotNull(network) { wifi.describeWifiBlock(observed, ssid.trim()) }
-                val dbclient = binaries.resolveNativeBinary("libdbclient.so", "dbclient")
-                    ?: error("Missing dbclient")
+                val dbclient = binaries.dbclient() ?: error("Missing dbclient")
                 wifi.withWorkspaceNetwork(cm, network) {
                     LanDiscovery.discoverByHostKey(cm, network, dbclient, validPort, hostKey, context.cacheDir)
                 }
@@ -147,51 +142,39 @@ class SyncRunner(private val context: Context) {
             }
             _state.update { current ->
                 current.copy(
-                    isDiscoveringHost = false,
-                    pairingFeedback = result.fold(
-                        onSuccess = { ip ->
-                            if (ip != null) "Found workstation at $ip"
-                            else "No workstation matching that SSH host key found on ${ssid.trim()}"
-                        },
-                        onFailure = { it.message ?: "Workstation discovery failed" },
+                    connection = current.connection.copy(
+                        isDiscoveringHost = false,
+                        feedback = result.fold(
+                            onSuccess = { ip ->
+                                if (ip != null) "Found workstation at $ip"
+                                else "No workstation matching that SSH host key found on ${ssid.trim()}"
+                            },
+                            onFailure = { it.message ?: "Workstation discovery failed" },
+                        ),
                     ),
                 )
             }
         }
     }
 
-    fun recoverWorkspace() = launchSync("workspace-recovery", null)
+    fun recoverWorkspace() = launchSync(SyncTrigger.RECOVERY, null)
 
     fun resolveWorkspaceReview(
         review: WorkspaceReview, choice: WorkspaceChoice, side: WorkspaceSide, name: String? = null,
     ) {
-        launchSync("review", Triple(review, choice, side to name))
+        launchSync(SyncTrigger.REVIEW, WorkspaceResolution(review, choice, side, name))
     }
 
-    fun probeNativeBinaries() {
-        scope.launch {
-            val probes = listOf(
-                binaries.probeOne("rsync", listOf("librsync.so", "rsync"), "--version"),
-                binaries.probeOne("dbclient", listOf("libdbclient.so", "dbclient"), "-h"),
-                binaries.probeOne("dropbearkey", listOf("libdropbearkey.so", "dropbearkey"), "-h"),
-            )
-            _state.update { it.copy(binaryProbes = probes) }
-        }
-    }
+    fun requestSync(trigger: SyncTrigger) = launchSync(trigger, null)
 
-    fun requestSync(trigger: String) = launchSync(trigger, null)
-
-    private fun launchSync(
-        trigger: String,
-        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
-    ) {
-        if (!synchronized(fileLock) { activeRun.compareAndSet(false, true) }) {
+    private fun launchSync(trigger: SyncTrigger, resolution: WorkspaceResolution?) {
+        if (!gate.tryAcquire()) {
             Log.i(TAG, "Sync already active; ignoring duplicate request ($trigger)")
             return
         }
         scope.launch {
             try {
-                executeSyncSession(trigger, resolution)
+                executeSync(trigger, resolution)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -199,158 +182,123 @@ class SyncRunner(private val context: Context) {
                 val workspace = files.loadWorkspaceState(files.readPairing())
                 _state.update {
                     it.copy(
-                        isRunning = false,
-                        statusMessage = error.message ?: "Workspace sync failed",
-                        workspaceReviews = workspace?.reviews ?: it.workspaceReviews,
-                        workspaceRecoveryPending = workspace?.pending?.isNotEmpty() ?: it.workspaceRecoveryPending,
+                        workspace = it.workspace.copy(
+                            status = SyncStatus.Failed(error.message ?: "Workspace sync failed"),
+                            reviews = workspace?.reviews ?: it.workspace.reviews,
+                            recoveryPending = workspace?.pending?.isNotEmpty() ?: it.workspace.recoveryPending,
+                        ),
                     )
                 }
             } finally {
-                _state.update { it.copy(isRunning = false) }
-                activeRun.set(false)
+                gate.release()
             }
         }
     }
 
-    private fun executeSyncSession(
-        trigger: String,
-        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
-    ) {
+    private fun executeSync(trigger: SyncTrigger, resolution: WorkspaceResolution?) {
         val suppressed = !notifications.canPostNotifications()
         val pairing = files.readPairing()
-        synchronized(fileLock) { files.writeKnownHosts(pairing) }
-
-        _state.update { current ->
-            current.copy(
-                isRunning = true,
-                statusMessage = "Checking prerequisites ($trigger)...",
+        gate.locked { files.writeKnownHosts(pairing) }
+        _state.update {
+            it.copy(
                 notificationSuppressed = suppressed,
+                workspace = it.workspace.copy(status = SyncStatus.Preparing),
             )
         }
 
-        // Common prerequisites
-        val commonBlock = verification.validateCommonPrerequisites(pairing)
-        if (commonBlock != null) {
-            handleSessionBlock(reason = commonBlock, suppressed = suppressed)
-            return
+        var record: RunRecord? = null
+        val result = session.run(
+            pairing = pairing,
+            resolution = resolution,
+            trigger = trigger,
+            onStatus = { status -> _state.update { it.copy(workspace = it.workspace.copy(status = status)) } },
+            onTransferStarted = {
+                record = RunRecord(
+                    UUID.randomUUID().toString(), System.currentTimeMillis(), null, "WORKSPACE", null,
+                    notificationSuppressed = suppressed,
+                )
+                history.upsertRunRecord(record!!)
+            },
+        )
+        when (result) {
+            is SyncSessionResult.Blocked -> handleBlocked(result.reason, suppressed)
+            is SyncSessionResult.Failed -> handleFailed(result.message, suppressed, record)
+            is SyncSessionResult.Completed -> handleCompleted(result, pairing, suppressed, record)
         }
-
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val wifiNetwork = wifi.currentWifiNetwork(cm)
-        if (wifiNetwork == null) {
-            handleSessionBlock(reason = WIFI_UNAVAILABLE, suppressed = suppressed)
-            return
-        }
-
-        // Resolve native binaries
-        val rsyncBin = binaries.resolveNativeBinary("librsync.so", "rsync")
-        val dbclientBin = binaries.resolveNativeBinary("libdbclient.so", "dbclient")
-        if (rsyncBin == null || dbclientBin == null) {
-            handleSessionBlock(reason = "Missing native rsync or dbclient binary", suppressed = suppressed)
-            return
-        }
-
-        executeWorkspaceSession(pairing, wifiNetwork, cm, suppressed, rsyncBin, dbclientBin, resolution, trigger == "workspace-recovery")
     }
 
-    private fun executeWorkspaceSession(
-        pairing: PairingConfig,
-        network: Network,
-        cm: ConnectivityManager,
+    private fun handleCompleted(
+        result: SyncSessionResult.Completed,
+        previousPairing: PairingConfig,
         suppressed: Boolean,
-        rsync: File,
-        ssh: File,
-        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>?,
-        recoverInterrupted: Boolean,
+        record: RunRecord?,
     ) {
-        val now = System.currentTimeMillis()
-        val record = RunRecord(UUID.randomUUID().toString(), now, null, "WORKSPACE", null,
-            notificationSuppressed = suppressed)
-        history.upsertRunRecord(record)
-        var activePairing = pairing
-        var result = runCatching {
-            wifi.withWorkspaceNetwork(cm, network) { lost ->
-                val transfer = WorkspaceTransfer(activePairing, ssh, rsync, files.sshHomeDir, lost, WorkspaceFilesystem.resolveRoot(activePairing.syncFolder))
-                val store = files.workspaceStore(activePairing)
-                if (recoverInterrupted) transfer.recoverAndStop(store) else transfer.run(store, resolution)
-            }
-        }
-        if (result.isFailure && isConnectionFailure(result.exceptionOrNull())) {
-            val discoveredIp = runCatching {
-                wifi.withWorkspaceNetwork(cm, network) {
-                    LanDiscovery.discoverByHostKey(
-                        cm, network, ssh, activePairing.port, activePairing.hostPubKey, context.cacheDir,
-                    )
-                }
-            }.getOrNull()
-            if (discoveredIp != null && discoveredIp != activePairing.host) {
-                val updatedPairing = activePairing.copy(host = discoveredIp)
-                synchronized(fileLock) {
-                    files.writePairing(PAIRING_FILE, updatedPairing)
-                    files.writeKnownHosts(updatedPairing)
-                }
-                activePairing = updatedPairing
-                _state.update { current ->
-                    current.copy(
-                        pairing = updatedPairing,
-                        statusMessage = "Workstation IP updated to $discoveredIp, retrying…",
-                    )
-                }
-                result = runCatching {
-                    wifi.withWorkspaceNetwork(cm, network) { lost ->
-                        val transfer = WorkspaceTransfer(activePairing, ssh, rsync, files.sshHomeDir, lost, WorkspaceFilesystem.resolveRoot(activePairing.syncFolder))
-                        val store = files.workspaceStore(activePairing)
-                        if (recoverInterrupted) transfer.recoverAndStop(store) else transfer.run(store, resolution)
-                    }
-                }
-            }
-        }
-        val workspaceState = result.getOrNull() ?: files.loadWorkspaceState(activePairing)
-        val reviews = workspaceState?.reviews.orEmpty()
-        val error = result.exceptionOrNull()?.message
         val status = when {
-            result.isFailure -> error ?: "Workspace sync needs attention"
-            reviews.isNotEmpty() -> "${reviews.size} items need review"
-            recoverInterrupted -> "Stopped retrying the interrupted transfer"
-            else -> "Shared folder is synced"
+            result.reviews.isNotEmpty() -> SyncStatus.NeedsReview(result.reviews.size)
+            result.recovered -> SyncStatus.RecoveryStopped
+            else -> SyncStatus.Synced
         }
-        val log = history.upsertRunRecord(record.copy(
-            endedAtEpochMs = System.currentTimeMillis(),
-            outcome = if (result.isFailure) SyncOutcome.FAILED
-                else if (reviews.isEmpty()) SyncOutcome.COMPLETE else SyncOutcome.PARTIAL,
-            blockedReason = error,
-        ))
-        _state.update { current ->
-            current.copy(
-                isRunning = false, statusMessage = status, workspaceReviews = reviews, runLog = log,
-                workspaceRecoveryPending = workspaceState?.pending?.isNotEmpty() == true,
+        val updatedLog = record?.let {
+            history.upsertRunRecord(
+                it.copy(
+                    endedAtEpochMs = System.currentTimeMillis(),
+                    outcome = if (result.reviews.isEmpty()) SyncOutcome.COMPLETE else SyncOutcome.PARTIAL,
+                ),
             )
         }
-        if (!suppressed) notifications.postNotification(status)
+        _state.update { current ->
+            current.copy(
+                connection = if (result.pairing != previousPairing) {
+                    current.connection.copy(config = result.pairing)
+                } else {
+                    current.connection
+                },
+                workspace = current.workspace.copy(
+                    status = status,
+                    reviews = result.reviews,
+                    recoveryPending = result.recoveryPending,
+                    runLog = updatedLog ?: current.workspace.runLog,
+                ),
+            )
+        }
+        if (!suppressed) notifications.postNotification(status.displayMessage)
     }
 
-    private fun isConnectionFailure(error: Throwable?): Boolean {
-        val msg = error?.message?.lowercase() ?: return false
-        return "connect failed" in msg ||
-            "connection refused" in msg ||
-            "timed out" in msg ||
-            "no route to host" in msg ||
-            "unreachable" in msg ||
-            "workspace transport failed" in msg
+    private fun handleFailed(message: String, suppressed: Boolean, record: RunRecord?) {
+        val workspace = files.loadWorkspaceState(files.readPairing())
+        val updatedLog = record?.let {
+            history.upsertRunRecord(
+                it.copy(
+                    endedAtEpochMs = System.currentTimeMillis(),
+                    outcome = SyncOutcome.FAILED,
+                    blockedReason = message,
+                ),
+            )
+        }
+        _state.update { current ->
+            current.copy(
+                workspace = current.workspace.copy(
+                    status = SyncStatus.Failed(message),
+                    runLog = updatedLog ?: current.workspace.runLog,
+                    reviews = workspace?.reviews ?: current.workspace.reviews,
+                    recoveryPending = workspace?.pending?.isNotEmpty() ?: current.workspace.recoveryPending,
+                ),
+            )
+        }
+        if (!suppressed) notifications.postNotification(message)
     }
 
-    private fun handleSessionBlock(reason: String, suppressed: Boolean) {
+    private fun handleBlocked(reason: String, suppressed: Boolean) {
         recordBlockedRun("WORKSPACE", reason, suppressed)
-        val msg = "Blocked: $reason"
-        val log = history.readRunLog()
         _state.update { current ->
             current.copy(
-                isRunning = false,
-                statusMessage = msg,
-                runLog = log,
+                workspace = current.workspace.copy(
+                    status = SyncStatus.Blocked(reason),
+                    runLog = history.readRunLog(),
+                ),
             )
         }
-        if (!suppressed) notifications.postNotification(msg)
+        if (!suppressed) notifications.postNotification(SyncStatus.Blocked(reason).displayMessage)
     }
 
     private fun recordBlockedRun(direction: String, reason: String, suppressed: Boolean) {

@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.pares.app.sync.SyncRunner
+import com.pares.app.sync.SyncTrigger
 import com.pares.app.ui.ParesScreen
 import com.pares.app.ui.ParesTheme
 import com.pares.app.ui.SetupViewModel
@@ -27,8 +28,10 @@ class MainActivity : ComponentActivity() {
         get() = (application as ParesApplication).syncRunner
 
     private val setup by lazy {
-        ViewModelProvider(this, viewModelFactory { initializer { SetupViewModel(runner.pairingCoordinator) } })
-            .get(SetupViewModel::class.java)
+        ViewModelProvider(
+            this,
+            viewModelFactory { initializer { SetupViewModel((application as ParesApplication).pairingOperations) } },
+        ).get(SetupViewModel::class.java)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,7 +42,7 @@ class MainActivity : ComponentActivity() {
             launchHandled = true
             Log.i(TAG, "MainActivity.onCreate fresh launch")
             if (runner.state.value.pairing.isConfigured) {
-                runner.requestSync("launch")
+                runner.requestSync(SyncTrigger.LAUNCH)
             }
         }
 
@@ -56,7 +59,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         Log.i(TAG, "MainActivity.onNewIntent launch")
         if (runner.state.value.pairing.isConfigured) {
-            runner.requestSync("new_intent")
+            runner.requestSync(SyncTrigger.NEW_INTENT)
         }
     }
 

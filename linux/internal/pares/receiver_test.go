@@ -173,9 +173,6 @@ func TestFolderReplacementPreservesSubtree(t *testing.T) {
 func TestReceiverSupportsPythonRecordsAndScopedStages(t *testing.T) {
 	store, settings, w := testWorkspace(t)
 	key := strings.Repeat("a", 64)
-	if os.Geteuid() == 0 {
-		t.Skip("the receiver requires a regular Linux user")
-	}
 	writeFile(t, filepath.Join(store.Config, key+".json"),
 		fmt.Sprintf(`{"version": 2, "root": %q, "device": %d, "inode": %d}`, settings.Root, settings.Device, settings.Inode))
 
@@ -316,9 +313,6 @@ func TestPrivateStorage(t *testing.T) {
 }
 
 func TestPairStdinStdoutAndValidation(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("pairing requires a regular Linux user")
-	}
 	store, settings, _ := testWorkspace(t)
 	if _, err := store.SelectFolder(settings.Root); err != nil {
 		t.Fatal(err)

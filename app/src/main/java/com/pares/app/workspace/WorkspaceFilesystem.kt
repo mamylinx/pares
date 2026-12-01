@@ -13,10 +13,22 @@ import java.security.MessageDigest
 import org.json.JSONObject
 
 internal object WorkspaceFilesystem {
-    val root: File get() = File(Environment.getExternalStorageDirectory(), "Documents/pares")
+    const val MAX_INVENTORY_DEPTH = 64
+    const val MAX_INVENTORY_ENTRIES = 10_000
+
+    /** The shared storage volume that contains user-visible folders. */
+    val storageRoot: File get() = Environment.getExternalStorageDirectory()
+
+    /**
+     * The platform's default workspace root. Only UI and setup boundaries use
+     * this convenience; transfer logic always receives an explicit root.
+     */
+    val defaultRoot: File get() = File(storageRoot, "Documents/pares")
 
     fun resolveRoot(path: String?): File =
-        if (path.isNullOrBlank()) root else File(path)
+        if (path.isNullOrBlank()) defaultRoot else File(path)
+
+    fun isStorageRoot(folder: File): Boolean = folder.canonicalFile == storageRoot.canonicalFile
 
     fun displayRoot(path: String?): String {
         val target = resolveRoot(path)
@@ -91,7 +103,9 @@ internal object WorkspaceFilesystem {
         val result = linkedMapOf<String, String>()
         var count = 0
         fun visit(file: File, relative: String, depth: Int): String {
-            check(depth <= 64 && ++count <= 10001) { "The sync tree exceeds the inventory limit" }
+            check(depth <= MAX_INVENTORY_DEPTH && ++count <= MAX_INVENTORY_ENTRIES) {
+                "The sync tree exceeds the inventory limit"
+            }
             val path = file.toPath()
             val before = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             val stat = Os.lstat(file.path)

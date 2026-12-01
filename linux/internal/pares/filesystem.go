@@ -13,6 +13,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Inventory limits are part of the workspace protocol, so the Android client
+// enforces the same values in WorkspaceFilesystem.kt.
+const (
+	maxInventoryDepth   = 64
+	maxInventoryEntries = 10_000
+)
+
 type Settings struct {
 	Version int    `json:"version"`
 	Root    string `json:"root"`
@@ -194,7 +201,7 @@ func inventory(root string, device uint64) (map[string]string, error) {
 	var visit func(string, string, int) (string, error)
 	visit = func(path, name string, depth int) (string, error) {
 		count++
-		if depth > 64 || count > 10000 {
+		if depth > maxInventoryDepth || count > maxInventoryEntries {
 			return "", errors.New("the sync tree exceeds the inventory limit")
 		}
 		info, err := stat(path)
@@ -392,7 +399,7 @@ func copyItem(source, destination string, device uint64, depth int) error {
 	if err != nil {
 		return err
 	}
-	if uint64(info.Dev) != device || depth > 64 {
+	if uint64(info.Dev) != device || depth > maxInventoryDepth {
 		return errors.New("source tree changed while staging")
 	}
 	if info.Mode&unix.S_IFMT == unix.S_IFDIR {

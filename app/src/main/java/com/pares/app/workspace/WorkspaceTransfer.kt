@@ -11,7 +11,7 @@ internal class WorkspaceTransfer(
     rsync: File,
     sshHome: File,
     wifiLost: () -> Boolean,
-    private val root: File = WorkspaceFilesystem.root,
+    private val root: File,
 ) {
     private val device: Long get() = WorkspaceFilesystem.device(root)
     private val remote = WorkspaceSshTransport(config, ssh, rsync, sshHome, wifiLost)
@@ -53,51 +53,17 @@ internal class WorkspaceTransfer(
 
     fun run(
         store: WorkspaceStore,
-        resolution: Triple<WorkspaceReview, WorkspaceChoice, Pair<WorkspaceSide, String?>>? = null,
+        resolution: WorkspaceResolution? = null,
     ): WorkspaceState {
         var state = store.load()
         val work = WorkspaceFilesystem.workArea(File(config.inboxKeyPath), root)
-        fun recover() {
-            for (step in state.pending.toList()) {
-                apply(step, state, work)
-                val local = WorkspaceFilesystem.pathUnder(root, step.path)
-                val matched = remoteIdentity(state, step.path) == step.after &&
-                    WorkspaceFilesystem.observed(local, device) == step.after
-                val common = if (matched) {
-                    val next = state.common.filterKeys { it != step.path && !it.startsWith("${step.path}/") }.toMutableMap()
-                    if (step.after != null) {
-                        for ((path, identity) in WorkspaceFilesystem.inventory(local, device)) {
-                            next[if (path.isEmpty()) step.path else "${step.path}/$path"] = identity
-                        }
-                        check(next[step.path] == step.after) { "The shared path changed during verification" }
-                    }
-                    next
-                } else {
-                    state.common
-                }
-                state = state.copy(common = common, pending = state.pending.drop(1))
-                store.save(state)
-                runCatching { finish(step.id) }
-                File(work, "operations/${step.id}").deleteRecursively()
-            }
-        }
         if (state.pending.isNotEmpty()) {
             inventories(state)
-            recover()
+            state = recoverPending(store, state, work)
         }
         var (android, linux) = inventories(state)
         if (resolution != null) {
-            val (review, action, selection) = resolution
-            val (side, name) = selection
-            val plan = workspacePlan(android, linux, state.common)
-            state = state.copy(common = plan.common, reviews = plan.reviews)
-            store.save(state)
-            check(review in plan.reviews) { "This conflict changed. Review the updated versions." }
-            check(!review.reason.startsWith("Name collides")) { "Rename the conflicting name on its device, then sync again" }
-            val steps = decision(review, action, side, name, android, linux)
-            state = state.copy(pending = steps)
-            store.save(state)
-            recover()
+            state = applyResolution(store, state, work, resolution)
             val scans = inventories(state)
             android = scans.first
             linux = scans.second
@@ -110,7 +76,7 @@ internal class WorkspaceTransfer(
             val step = WorkspaceStep(token(), other(copy.from), copy.path, copy.before, copy.identity, copy.path)
             state = state.copy(pending = listOf(step))
             store.save(state)
-            recover()
+            state = recoverPending(store, state, work)
         }
         val (finalAndroid, finalLinux) = inventories(state)
         val finalPlan = workspacePlan(finalAndroid, finalLinux, state.common)
@@ -137,6 +103,54 @@ internal class WorkspaceTransfer(
         val (android, linux) = inventories(state)
         val refreshed = workspacePlan(android, linux, state.common)
         return state.copy(common = refreshed.common, reviews = refreshed.reviews).also(store::save)
+    }
+
+    /** Applies one user decision, then replays the resulting pending steps. */
+    private fun applyResolution(
+        store: WorkspaceStore,
+        state: WorkspaceState,
+        work: File,
+        resolution: WorkspaceResolution,
+    ): WorkspaceState {
+        val (review, action, side, name) = resolution
+        val (android, linux) = inventories(state)
+        val plan = workspacePlan(android, linux, state.common)
+        var updated = state.copy(common = plan.common, reviews = plan.reviews)
+        store.save(updated)
+        check(review in plan.reviews) { "This conflict changed. Review the updated versions." }
+        check(!review.reason.startsWith("Name collides")) { "Rename the conflicting name on its device, then sync again" }
+        val steps = decision(review, action, side, name, android, linux)
+        updated = updated.copy(pending = steps)
+        store.save(updated)
+        return recoverPending(store, updated, work)
+    }
+
+    /** Replays pending journal entries until the journal is empty. */
+    private fun recoverPending(store: WorkspaceStore, state: WorkspaceState, work: File): WorkspaceState {
+        var current = state
+        for (step in current.pending.toList()) {
+            applyStep(step, current, work)
+            val local = WorkspaceFilesystem.pathUnder(root, step.path)
+            val matched = remoteIdentity(current, step.path) == step.after &&
+                WorkspaceFilesystem.observed(local, device) == step.after
+            val common = if (matched) {
+                val next = current.common.filterKeys { it != step.path && !it.startsWith("${step.path}/") }.toMutableMap()
+                if (step.after != null) {
+                    for ((path, identity) in WorkspaceFilesystem.inventory(local, device)) {
+                        next[if (path.isEmpty()) step.path else "${step.path}/$path"] = identity
+                    }
+                    check(next[step.path] == step.after) { "The shared path changed during verification" }
+                }
+                next
+            } else {
+                current.common
+            }
+            current = current.copy(common = common, pending = current.pending.drop(1))
+            store.save(current)
+            runCatching { finish(step.id) }
+            File(work, "operations/${step.id}").deleteRecursively()
+        }
+        return current
     }
 
     private fun decision(
@@ -191,7 +205,7 @@ internal class WorkspaceTransfer(
         return response.optString("value").takeUnless { response.isNull("value") }
     }
 
-    private fun apply(step: WorkspaceStep, state: WorkspaceState, work: File) {
+    private fun applyStep(step: WorkspaceStep, state: WorkspaceState, work: File) {
         val local = step.destination == WorkspaceSide.ANDROID
         val localPath = WorkspaceFilesystem.pathUnder(root, if (local) step.path else step.sourcePath ?: step.path)
         val stage = File(work, "operations/${step.id}").apply {

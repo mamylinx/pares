@@ -86,41 +86,54 @@ func portFromConfig(main, dropIn string) int {
 }
 
 func CheckSSH(ctx context.Context) SSHStatus {
-	output, err := commandOutput(ctx, 3*time.Second, "/usr/bin/systemctl", "show", "--property=ActiveState", "--property=Listen", "--value", "ssh.socket")
 	port := 0
-	if err == nil {
-		port = portFromSocket(string(output))
+	if systemctl, err := exec.LookPath("systemctl"); err == nil {
+		if output, err := commandOutput(ctx, 3*time.Second, systemctl, "show", "--property=ActiveState", "--property=Listen", "--value", "ssh.socket"); err == nil {
+			port = portFromSocket(string(output))
+		}
 	}
 	if port == 0 {
 		port = portFromConfig("/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d")
 	}
-	if !regularFile("/usr/sbin/sshd") {
+	if !hasCommand("sshd") {
 		return SSHStatus{port, SSHMissing, "OpenSSH Server is missing."}
 	}
-	if !regularFile("/usr/bin/rsync") {
+	if !hasCommand("rsync") {
 		return SSHStatus{port, SSHDependency, "Install rsync using your system package manager."}
 	}
-	_, err = commandOutput(ctx, 4*time.Second, "/usr/bin/ssh-keyscan", "-t", "ed25519", "-T", "2", "-p", strconv.Itoa(port), "127.0.0.1")
-	if err == nil {
-		return SSHStatus{port, SSHListening, "SSH is listening locally. Verify from your phone."}
-	}
-	output, _ = commandOutput(ctx, 3*time.Second, "/usr/bin/systemctl", "show", "--property=ActiveState", "--value", "ssh.service", "sshd.service", "ssh.socket")
-	states := strings.Fields(string(output))
-	if len(states) > 0 {
-		stopped := true
-		for _, state := range states {
-			stopped = stopped && state == "inactive"
+	if keyscan, err := exec.LookPath("ssh-keyscan"); err == nil {
+		if _, err := commandOutput(ctx, 4*time.Second, keyscan, "-t", "ed25519", "-T", "2", "-p", strconv.Itoa(port), "127.0.0.1"); err == nil {
+			return SSHStatus{port, SSHListening, "SSH is listening locally. Verify from your phone."}
 		}
-		if stopped {
-			return SSHStatus{port, SSHInactive, "OpenSSH Server is installed. Its service is stopped."}
+	}
+	if systemctl, err := exec.LookPath("systemctl"); err == nil {
+		output, _ := commandOutput(ctx, 3*time.Second, systemctl, "show", "--property=ActiveState", "--value", "ssh.service", "sshd.service", "ssh.socket")
+		states := strings.Fields(string(output))
+		if len(states) > 0 {
+			stopped := true
+			for _, state := range states {
+				stopped = stopped && state == "inactive"
+			}
+			if stopped {
+				return SSHStatus{port, SSHInactive, "OpenSSH Server is installed. Its service is stopped."}
+			}
 		}
 	}
 	return SSHStatus{port, SSHUnreachable, "SSH is not reachable on the local port. Check the service and listening address."}
 }
 
-func regularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+func hasCommand(name string) bool {
+	if _, err := exec.LookPath(name); err == nil {
+		return true
+	}
+	// Desktop sessions do not always include sbin directories in PATH.
+	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 func HostKey() (string, error) {
@@ -222,8 +235,8 @@ func ConfigureSSH(ctx context.Context, state SSHState) error {
 	var args []string
 	switch state {
 	case SSHMissing, SSHDependency:
-		for _, program := range []string{"/usr/bin/apt-get", "/usr/bin/dnf"} {
-			if regularFile(program) {
+		for _, manager := range []string{"apt-get", "dnf"} {
+			if program, err := exec.LookPath(manager); err == nil {
 				args = []string{program, "install", "-y", "openssh-server", "rsync"}
 				break
 			}
@@ -233,15 +246,20 @@ func ConfigureSSH(ctx context.Context, state SSHState) error {
 		}
 	case SSHInactive:
 		unit := "sshd.service"
-		if regularFile("/usr/bin/apt-get") {
+		if hasCommand("apt-get") {
 			unit = "ssh.service"
 		}
-		args = []string{"/usr/bin/systemctl", "start", unit}
+		systemctl, err := exec.LookPath("systemctl")
+		if err != nil {
+			return errors.New("systemctl is unavailable; ask an administrator to start SSH")
+		}
+		args = []string{systemctl, "start", unit}
 	default:
 		return errors.New("there is no SSH system action for this status")
 	}
-	if !regularFile("/usr/bin/pkexec") {
+	pkexec, err := exec.LookPath("pkexec")
+	if err != nil {
 		return errors.New("system authorization is unavailable; ask an administrator to complete SSH setup")
 	}
-	return exec.CommandContext(ctx, "/usr/bin/pkexec", args...).Run()
+	return exec.CommandContext(ctx, pkexec, args...).Run()
 }

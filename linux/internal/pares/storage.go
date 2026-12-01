@@ -85,7 +85,11 @@ func checkPrivateUserGroup(gid uint32) bool {
 	if err != nil || account.Gid != groupID {
 		return false
 	}
-	output, err := exec.Command("/usr/bin/getent", "group", groupID).Output()
+	getent, err := exec.LookPath("getent")
+	if err != nil {
+		return false
+	}
+	output, err := exec.Command(getent, "group", groupID).Output()
 	if err != nil {
 		return false
 	}
@@ -98,7 +102,7 @@ func checkPrivateUserGroup(gid uint32) bool {
 			return false
 		}
 	}
-	output, err = exec.Command("/usr/bin/getent", "passwd").Output()
+	output, err = exec.Command(getent, "passwd").Output()
 	if err != nil {
 		return false
 	}

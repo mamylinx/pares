@@ -21,6 +21,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.milliseconds
 
 internal const val WIFI_UNAVAILABLE = "No active Wi-Fi connection"
 
@@ -106,6 +107,9 @@ internal class WifiConnection(private val context: Context) {
     fun currentWifiNetwork(cm: ConnectivityManager): Network? =
         selectWifiNetwork(cm.activeNetwork, directWifiNetworks(cm))
 
+    fun connectivityManager(): ConnectivityManager =
+        context.getSystemService(ConnectivityManager::class.java)
+
     @RequiresApi(Build.VERSION_CODES.S)
     private suspend fun awaitWifiSsid(cm: ConnectivityManager, selected: Network): String? {
         val result = CompletableDeferred<String?>()
@@ -131,7 +135,7 @@ internal class WifiConnection(private val context: Context) {
             return null
         }
         return try {
-            withTimeoutOrNull(WIFI_SSID_TIMEOUT_MS) { result.await() }
+            withTimeoutOrNull(WIFI_SSID_TIMEOUT_MS.milliseconds) { result.await() }
         } finally {
             runCatching { cm.unregisterNetworkCallback(callback) }
         }

@@ -82,9 +82,6 @@ func (s Store) ManagedKeys() ([]string, error) {
 }
 
 func (s Store) withKeyLock(run func() error) error {
-	if os.Geteuid() == 0 {
-		return errors.New("run Pares Setup as your regular Linux user")
-	}
 	path := filepath.Dir(s.Authorized)
 	if err := privateDirectory(path); err != nil {
 		return err

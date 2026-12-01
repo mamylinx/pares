@@ -6,6 +6,7 @@ import android.os.Bundle
 import com.pares.app.model.PairingConfig
 import com.pares.app.workspace.WorkspaceChoice
 import com.pares.app.workspace.WorkspaceFilesystem
+import com.pares.app.workspace.WorkspaceResolution
 import com.pares.app.workspace.WorkspaceSide
 import com.pares.app.workspace.WorkspaceStep
 import com.pares.app.workspace.WorkspaceStore
@@ -55,16 +56,16 @@ class WorkspaceSmoke : Instrumentation() {
             var conflict = state.reviews.single { it.path == "conflict.txt" }
             File(root, "conflict.txt").writeText("changed while review was open")
             check(runCatching {
-                transfer.run(store, Triple(conflict, WorkspaceChoice.OVERWRITE, WorkspaceSide.LINUX to null))
+                transfer.run(store, WorkspaceResolution(conflict, WorkspaceChoice.OVERWRITE, WorkspaceSide.LINUX))
             }.isFailure)
             check(File(root, "conflict.txt").readText() == "changed while review was open")
             File(root, "conflict.txt").writeText("Android version")
             conflict = transfer.run(store).reviews.single { it.path == "conflict.txt" }
-            state = transfer.run(store, Triple(conflict, WorkspaceChoice.RENAME, WorkspaceSide.ANDROID to "conflict (Android).txt"))
+            state = transfer.run(store, WorkspaceResolution(conflict, WorkspaceChoice.RENAME, WorkspaceSide.ANDROID, "conflict (Android).txt"))
             check(File(root, "conflict.txt").readText() == "Linux version")
             check(File(root, "conflict (Android).txt").readText() == "Android version")
             conflict = state.reviews.single { it.path == "type" }
-            state = transfer.run(store, Triple(conflict, WorkspaceChoice.OVERWRITE, WorkspaceSide.LINUX to null))
+            state = transfer.run(store, WorkspaceResolution(conflict, WorkspaceChoice.OVERWRITE, WorkspaceSide.LINUX))
             check(File(root, "type/empty").isDirectory && state.reviews.isEmpty())
             File(root, "phone.txt").writeText("updated from Android")
             check(transfer.run(store).reviews.isEmpty())

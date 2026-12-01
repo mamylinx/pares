@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"os/user"
 	"strconv"
 	"time"
 
@@ -18,7 +15,6 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mamylinx/pares/linux/internal/pares"
-	qrcode "github.com/skip2/go-qrcode"
 )
 
 const (
@@ -32,13 +28,12 @@ type setup struct {
 	store      pares.Store
 	ctx        context.Context
 
-	folder      string
-	keys        []string
-	index       int
-	ssh         pares.SSHStatus
-	busy        bool
-	qrSessionID string
-	qrCancel    context.CancelFunc
+	folder string
+	keys   []string
+	index  int
+	ssh    pares.SSHStatus
+	busy   bool
+	qr     qrSession
 
 	folderPath, sshStatus, status, qrMeta             *widget.Label
 	phoneStatus, sshTitle, sshPort, keyCount          *canvas.Text
@@ -54,7 +49,7 @@ type setup struct {
 
 func newSetup(window fyne.Window, store pares.Store) *setup {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &setup{window: window, store: store, ctx: ctx, index: -1, folder: store.SelectedFolder()}
+	s := &setup{window: window, store: store, ctx: ctx, index: -1, folder: store.SelectedFolder(), qr: qrSession{store: store}}
 	window.SetOnClosed(func() {
 		s.stopQRSession()
 		cancel()
@@ -392,14 +387,7 @@ func (s *setup) checkSSH() {
 }
 
 func (s *setup) stopQRSession() {
-	if s.qrCancel != nil {
-		s.qrCancel()
-		s.qrCancel = nil
-	}
-	if s.qrSessionID != "" {
-		_ = s.store.RemoveTempPairingKey(s.qrSessionID)
-		s.qrSessionID = ""
-	}
+	s.qr.stop()
 }
 
 func (s *setup) closeQRDialog() {
@@ -432,7 +420,6 @@ func (s *setup) showQRDialog() {
 func (s *setup) startQRPairing() {
 	s.stopQRSession()
 	s.startWork()
-	//s.report("Generating pairing QR code…")
 	go func() {
 		status := pares.CheckSSH(s.ctx)
 		if status.State != pares.SSHListening {
@@ -443,115 +430,56 @@ func (s *setup) startQRPairing() {
 			})
 			return
 		}
-		host, hostErr := pares.PrimaryAddress()
-		fp, fpErr := pares.HostKeyFingerprint()
-		account, userErr := user.Current()
-		var session pares.TempPairingSession
-		var sessErr error
-		if hostErr == nil && fpErr == nil && userErr == nil {
-			session, sessErr = s.store.CreateTempPairingKey(pairingQRTTL)
+		session, qr, err := createPairingQR(s.store, status, pairingQRTTL)
+		if err == nil && s.ctx.Err() != nil {
+			_ = s.store.RemoveTempPairingKey(session.SessionID)
+			return
 		}
-		var qrErr error
-		var payloadBytes []byte
-		var qr *qrcode.QRCode
-		if hostErr == nil && fpErr == nil && userErr == nil && sessErr == nil {
-			payload := struct {
-				V  int    `json:"v"`
-				H  string `json:"h"`
-				P  int    `json:"p"`
-				U  string `json:"u"`
-				FP string `json:"fp"`
-				K  string `json:"k"`
-			}{
-				V:  1,
-				H:  host,
-				P:  status.Port,
-				U:  account.Username,
-				FP: fp,
-				K:  base64.RawURLEncoding.EncodeToString(session.PrivateKey),
-			}
-			payloadBytes, qrErr = json.Marshal(payload)
-			if qrErr == nil {
-				qr, qrErr = qrcode.New(string(payloadBytes), qrcode.Medium)
-			}
-		}
-
 		s.finishWork(func() {
 			s.updateSSH(status)
-			for _, err := range []error{hostErr, fpErr, userErr, sessErr, qrErr} {
-				if err != nil {
-					if session.SessionID != "" {
-						_ = s.store.RemoveTempPairingKey(session.SessionID)
-					}
-					s.closeQRDialog()
-					s.report("Could not generate pairing QR code. " + err.Error())
-					return
-				}
+			if err != nil {
+				s.closeQRDialog()
+				s.report("Could not generate pairing QR code. " + err.Error())
+				return
 			}
-			qrCtx, qrCancel := context.WithCancel(s.ctx)
-			s.qrSessionID = session.SessionID
-			s.qrCancel = qrCancel
+			qrCtx := s.qr.begin(s.ctx, session)
 			s.qrImage.Image = qr.Image(300)
 			s.qrImage.Refresh()
 			s.qrMeta.SetText(fmt.Sprintf("Session %s — expires in 180s", session.SessionID[:8]))
 			s.showQRDialog()
-			//s.report("Scan the QR code in the Pares Android app.")
-			go s.watchQRSession(qrCtx, session)
+			go s.watchQR(qrCtx, session)
 		})
 	}()
 }
 
-func (s *setup) watchQRSession(qrCtx context.Context, session pares.TempPairingSession) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-qrCtx.Done():
-			return
-		case <-ticker.C:
-			present, err := s.store.HasTempPairingKey(session.SessionID)
-			if err == nil && !present {
-				fyne.Do(func() {
-					if s.qrSessionID != session.SessionID {
-						return
-					}
-					s.qrSessionID = ""
-					if s.qrCancel != nil {
-						s.qrCancel()
-						s.qrCancel = nil
-					}
-					s.closeQRDialog()
-					if err := s.refreshKeys(""); err != nil {
-						s.report("Phone paired, but could not refresh managed keys. " + err.Error())
-						return
-					}
-					s.report("Phone paired over SSH.")
-				})
-				return
-			}
-			remaining := int(time.Until(session.ExpiresAt).Seconds())
-			if remaining <= 0 {
-				_ = s.store.RemoveTempPairingKey(session.SessionID)
-				fyne.Do(func() {
-					if s.qrSessionID != session.SessionID {
-						return
-					}
-					s.qrSessionID = ""
-					if s.qrCancel != nil {
-						s.qrCancel()
-						s.qrCancel = nil
-					}
-					s.closeQRDialog()
-					s.report("Pairing QR code expired. Generate a new one to pair.")
-				})
-				return
-			}
-			fyne.Do(func() {
-				if s.qrSessionID == session.SessionID {
-					s.qrMeta.SetText(fmt.Sprintf("Session %s — expires in %ds", session.SessionID[:8], remaining))
+func (s *setup) watchQR(qrCtx context.Context, session pares.TempPairingSession) {
+	for event := range watchPairing(qrCtx, s.store, session) {
+		fyne.Do(func() {
+			switch {
+			case event.Paired:
+				if !s.qr.current(session.SessionID) {
+					return
 				}
-			})
-		}
+				s.qr.release()
+				s.closeQRDialog()
+				if err := s.refreshKeys(""); err != nil {
+					s.report("Phone paired, but could not refresh managed keys. " + err.Error())
+					return
+				}
+				s.report("Phone paired over SSH.")
+			case event.Expired:
+				if !s.qr.current(session.SessionID) {
+					return
+				}
+				s.qr.release()
+				s.closeQRDialog()
+				s.report("Pairing QR code expired. Generate a new one to pair.")
+			default:
+				if s.qr.current(session.SessionID) {
+					s.qrMeta.SetText(fmt.Sprintf("Session %s — expires in %ds", session.SessionID[:8], event.Remaining))
+				}
+			}
+		})
 	}
 }
 

@@ -1,6 +1,5 @@
 package com.pares.app.workspace
 
-import android.os.Environment
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -10,7 +9,7 @@ internal data class WorkspaceFolderLocation(val root: File, val initial: File)
 internal object WorkspaceFolderBrowser {
     suspend fun open(initialPath: String): Result<WorkspaceFolderLocation> = withContext(Dispatchers.IO) {
         runCatching {
-            val root = Environment.getExternalStorageDirectory().canonicalFile
+            val root = WorkspaceFilesystem.storageRoot.canonicalFile
             val candidate = WorkspaceFilesystem.resolveRoot(initialPath).canonicalFile
             WorkspaceFolderLocation(root, if (candidate.isDirectory) candidate else root)
         }

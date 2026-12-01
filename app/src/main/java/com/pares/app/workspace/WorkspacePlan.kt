@@ -22,6 +22,14 @@ internal data class WorkspacePlan(
     val reviews: List<WorkspaceReview>,
 )
 
+/** A user's decision for one review item. Replaces an anonymous Triple. */
+internal data class WorkspaceResolution(
+    val review: WorkspaceReview,
+    val choice: WorkspaceChoice,
+    val side: WorkspaceSide,
+    val name: String? = null,
+)
+
 internal const val WORKSPACE_PARTIAL_DIR = ".pares-partials"
 
 internal fun workspaceName(name: String): Boolean =

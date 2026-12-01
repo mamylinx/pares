@@ -12,6 +12,10 @@ import (
 
 func main() {
 	unix.Umask(0o077)
+	if os.Geteuid() == 0 {
+		fmt.Fprintln(os.Stderr, "Run Pares as your regular Linux user")
+		os.Exit(1)
+	}
 	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[1] == "--pair") {
 		os.Exit(1)
 	}

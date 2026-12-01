@@ -64,6 +64,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.pares.app.R
 import com.pares.app.sync.SyncRunner
+import com.pares.app.sync.SyncTrigger
 import com.pares.app.workspace.WorkspaceFilesystem
 import com.pares.app.workspace.WorkspaceReview
 
@@ -289,7 +290,7 @@ internal fun ParesScreen(runner: SyncRunner, setup: SetupViewModel) {
                         currentWifiSsid = currentWifiSsid,
                         showRecentRuns = showRecentRuns,
                         onToggleRuns = { showRecentRuns = !showRecentRuns },
-                        onSync = { runner.requestSync("manual") },
+                        onSync = { runner.requestSync(SyncTrigger.MANUAL) },
                         onSetup = { showSetup = true },
                         onNetwork = {
                             setupTarget = SetupSection.Network
