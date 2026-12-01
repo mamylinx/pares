@@ -1,0 +1,445 @@
+package pares
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	controlCommand = "pares-workspace-v1"
+	rsyncCommand   = "rsync --server --daemon ."
+	probePayload   = "pares workspace probe v1"
+	maxRequest     = 64 * 1024
+	maxBatches     = 32
+)
+
+var (
+	keyID   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	batchID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	itemID  = regexp.MustCompile(`^[fd]:[0-9a-f]{64}$`)
+)
+
+type request struct {
+	Action string          `json:"action"`
+	ID     string          `json:"id"`
+	Path   string          `json:"path"`
+	Before json.RawMessage `json:"before"`
+	After  *string         `json:"after"`
+}
+
+type operation struct {
+	Kind      string  `json:"kind"`
+	Path      string  `json:"path,omitempty"`
+	Before    *string `json:"before"`
+	After     *string `json:"after"`
+	Committed bool    `json:"committed,omitempty"`
+}
+
+type workspace struct {
+	root, identity, work, batches, recovery string
+	device                                  uint64
+}
+
+func newWorkspace(store Store, settings Settings, fingerprint string) (workspace, error) {
+	info, err := store.validateRoot(settings.Root)
+	if err != nil {
+		return workspace{}, err
+	}
+	if uint64(info.Dev) != settings.Device || info.Ino != settings.Inode {
+		return workspace{}, errors.New("workspace folder identity changed")
+	}
+	work, err := statePath(settings.Root, fingerprint, settings.Device)
+	if err != nil {
+		return workspace{}, err
+	}
+	return workspace{
+		root: settings.Root, identity: fmt.Sprintf("%d:%d", info.Dev, info.Ino),
+		device: settings.Device, work: work, batches: filepath.Join(work, "batches"),
+		recovery: filepath.Join(work, "recovery"),
+	}, nil
+}
+
+func Receive(store Store, fingerprint, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if os.Geteuid() == 0 || !keyID.MatchString(fingerprint) || (command != controlCommand && command != rsyncCommand) {
+		return errors.New("invalid workspace session")
+	}
+	var settings Settings
+	if err := readJSON(filepath.Join(store.Config, fingerprint+".json"), &settings); err != nil {
+		return err
+	}
+	if settings.Version != 2 {
+		return errors.New("unsupported workspace settings version")
+	}
+	w, err := newWorkspace(store, settings, fingerprint)
+	if err != nil {
+		return err
+	}
+	return withLock(filepath.Join(w.work, "transfer.lock"), func() error {
+		for _, path := range []string{w.batches, w.recovery} {
+			if err := privateDirectory(path); err != nil {
+				return err
+			}
+		}
+		if command == rsyncCommand {
+			return w.daemon(stdin, stdout, stderr)
+		}
+		return w.serveControl(stdin, stdout)
+	})
+}
+
+type response map[string]any
+
+func (w workspace) serveControl(stdin io.Reader, stdout io.Writer) error {
+	result, err := w.readControl(stdin)
+	if err != nil {
+		result = response{"ok": false, "error": err.Error()}
+	} else {
+		if result == nil {
+			result = make(response)
+		}
+		result["ok"] = true
+	}
+	return json.NewEncoder(stdout).Encode(result)
+}
+
+func (w workspace) readControl(stdin io.Reader) (response, error) {
+	data, err := io.ReadAll(io.LimitReader(stdin, maxRequest+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRequest {
+		return nil, errors.New("workspace command exceeds the request limit")
+	}
+	var req request
+	if err := json.Unmarshal(data, &req); err != nil {
+		return nil, err
+	}
+	return w.control(req)
+}
+
+func (w workspace) control(req request) (response, error) {
+	switch req.Action {
+	case "hello":
+		if err := w.prune(); err != nil {
+			return nil, err
+		}
+		if err := checkPublication(w.work); err != nil {
+			return nil, err
+		}
+		return response{"version": 1, "root": w.identity}, nil
+	case "inventory":
+		items, err := inventory(w.root, w.device)
+		delete(items, "")
+		return response{"root": w.identity, "entries": items}, err
+	case "fingerprint":
+		path, err := pathUnder(w.root, req.Path, w.device)
+		if err != nil {
+			return nil, err
+		}
+		value, err := observed(path, w.device)
+		return response{"root": w.identity, "value": nullable(value)}, err
+	}
+
+	if !batchID.MatchString(req.ID) {
+		return nil, errors.New("invalid operation ID")
+	}
+	batch := filepath.Join(w.batches, req.ID)
+	details := filepath.Join(batch, "operation.json")
+	stage := filepath.Join(batch, "transfer", "item")
+	backup := filepath.Join(w.recovery, req.ID)
+
+	switch req.Action {
+	case "probe":
+		if err := w.checkCapacity(batch, false); err != nil {
+			return nil, err
+		}
+		if err := privateDirectory(filepath.Dir(stage)); err != nil {
+			return nil, err
+		}
+		return nil, save(details, operation{Kind: "probe"})
+	case "read", "write", "remove":
+		return w.prepare(req, batch, details, stage)
+	}
+
+	var record operation
+	err := readJSON(details, &record)
+	switch req.Action {
+	case "finish", "cancel":
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if req.Action == "finish" && record.Kind != "read" && record.Kind != "probe" && !record.Committed {
+			return nil, errors.New("operation still needs recovery")
+		}
+		if req.Action == "cancel" && (record.Kind == "write" || record.Kind == "remove") && !record.Committed {
+			target, err := pathUnder(w.root, record.Path, w.device)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := stat(backup); err == nil {
+				if err := restoreBackup(backup, target, w.device); err != nil {
+					return nil, err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		}
+		return nil, w.removeBatch(batch)
+	case "probe_commit":
+		if err != nil {
+			return nil, err
+		}
+		if record.Kind != "probe" || record.Path != "" || record.Before != nil || record.After != nil || record.Committed {
+			return nil, errors.New("invalid verification batch")
+		}
+		expected := fmt.Sprintf("f:%x", sha256.Sum256([]byte(probePayload)))
+		if err := expect(stage, expected, w.device, "workspace probe payload did not verify"); err != nil {
+			return nil, err
+		}
+		return nil, save(details, operation{Kind: "read"})
+	case "commit":
+		if err != nil {
+			return nil, err
+		}
+		return w.commit(record, details, stage, backup)
+	default:
+		return nil, errors.New("unsupported workspace operation")
+	}
+}
+
+func nullable(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func fingerprint(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func validIdentity(value *string, optional bool) bool {
+	if value == nil {
+		return optional
+	}
+	return itemID.MatchString(*value)
+}
+
+func (w workspace) removeBatch(path string) error {
+	if err := os.RemoveAll(path); err != nil {
+		return err
+	}
+	return syncDirectory(w.batches)
+}
+
+func (w workspace) prepare(req request, batch, details, stage string) (response, error) {
+	var before *string
+	if err := json.Unmarshal(req.Before, &before); err != nil ||
+		!validIdentity(before, req.Action == "write") || !validIdentity(req.After, req.Action != "write") {
+		return nil, errors.New("invalid item fingerprint")
+	}
+	if req.Action != "write" && req.After != nil {
+		return nil, errors.New("this operation does not accept a replacement")
+	}
+	target, err := pathUnder(w.root, req.Path, w.device)
+	if err != nil {
+		return nil, err
+	}
+	record := operation{Kind: req.Action, Path: req.Path, Before: before, After: req.After}
+	var saved operation
+	if err := readJSON(details, &saved); err == nil {
+		if saved.Kind != record.Kind || saved.Path != record.Path ||
+			fingerprint(saved.Before) != fingerprint(before) || fingerprint(saved.After) != fingerprint(req.After) {
+			return nil, errors.New("operation parameters changed")
+		}
+		return response{"committed": saved.Committed}, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := w.checkCapacity(batch, true); err != nil {
+		return nil, err
+	}
+	if err := expect(target, fingerprint(before), w.device, "workspace item changed; review it again"); err != nil {
+		return nil, err
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(w.work, &fs); err != nil {
+		return nil, err
+	}
+	if uint64(fs.Bavail)*uint64(fs.Bsize) < 50*1024*1024 {
+		return nil, errors.New("insufficient workspace storage")
+	}
+	if err := privateDirectory(filepath.Dir(stage)); err != nil {
+		return nil, err
+	}
+	if req.Action == "read" {
+		staged, err := observed(stage, w.device)
+		if err != nil {
+			return nil, err
+		}
+		if staged != fingerprint(before) {
+			if err := os.RemoveAll(stage); err != nil {
+				return nil, err
+			}
+			if err := copySnapshot(target, stage, fingerprint(before), w.device); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return nil, save(details, record)
+}
+
+func (w workspace) checkCapacity(batch string, allowExisting bool) error {
+	if _, err := stat(batch); err == nil {
+		if allowExisting {
+			return nil
+		}
+		return errors.New("could not prepare verification")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entries, err := os.ReadDir(w.batches)
+	if err != nil {
+		return err
+	}
+	if len(entries) >= maxBatches {
+		return errors.New("too many pending transfers")
+	}
+	return nil
+}
+
+func (w workspace) commit(record operation, details, stage, backup string) (response, error) {
+	if record.Kind != "write" && record.Kind != "remove" {
+		return nil, errors.New("read stages cannot publish")
+	}
+	target, err := pathUnder(w.root, record.Path, w.device)
+	if err != nil {
+		return nil, err
+	}
+	before, after := fingerprint(record.Before), fingerprint(record.After)
+	if !record.Committed {
+		if before != "" {
+			if err := save(backup+".json", record); err != nil {
+				return nil, err
+			}
+		}
+		if err := publication(target, stage, backup, before, after, w.device); err != nil {
+			return nil, err
+		}
+		record.Committed = true
+		if err := save(details, record); err != nil {
+			return nil, err
+		}
+	}
+	return response{"committed": true}, expect(target, after, w.device, "the published path changed")
+}
+
+func (w workspace) prune() error {
+	batches, err := os.ReadDir(w.batches)
+	if err != nil {
+		return err
+	}
+	for _, batch := range batches {
+		if !batchID.MatchString(batch.Name()) || !batch.IsDir() {
+			continue
+		}
+		path := filepath.Join(w.batches, batch.Name())
+		details := filepath.Join(path, "operation.json")
+		info, err := os.Lstat(details)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if time.Since(info.ModTime()) <= 24*time.Hour {
+			continue
+		}
+		var record operation
+		if err := readJSON(details, &record); err != nil {
+			return err
+		}
+		if record.Kind == "read" || record.Kind == "probe" || record.Committed {
+			if err := w.removeBatch(path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w workspace) daemonConfig() (string, error) {
+	var config strings.Builder
+	config.WriteString("use chroot = no\nlist = no\nmunge symlinks = yes\ntimeout = 120\n")
+	batches, err := os.ReadDir(w.batches)
+	if err != nil {
+		return "", err
+	}
+	for _, batch := range batches {
+		if !batchID.MatchString(batch.Name()) || !batch.IsDir() {
+			continue
+		}
+		path := filepath.Join(w.batches, batch.Name())
+		var record operation
+		err := readJSON(filepath.Join(path, "operation.json"), &record)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if record.Committed || (record.Kind != "read" && record.Kind != "write" && record.Kind != "probe") {
+			continue
+		}
+		transfer := filepath.Join(path, "transfer")
+		if err := privateDirectory(transfer); err != nil {
+			return "", err
+		}
+		readOnly, writeOnly := "no", "yes"
+		if record.Kind == "read" {
+			readOnly, writeOnly = "yes", "no"
+		}
+		fmt.Fprintf(&config, "[stage%s]\npath = %s\nread only = %s\nwrite only = %s\n", batch.Name(), transfer, readOnly, writeOnly)
+		config.WriteString("refuse options = delete* remove* inplace append* links hard-links devices specials " +
+			"copy-links copy-dirlinks keep-dirlinks perms owner group acls xattrs chmod backup* " +
+			"temp-dir *-dest delay-updates delay-symlinks write-devices copy-devices log-file files-from early-input\n")
+	}
+	return config.String(), nil
+}
+
+func (w workspace) daemon(stdin io.Reader, stdout, stderr io.Writer) error {
+	config, err := w.daemonConfig()
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(w.work, "rsync-*.conf")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = io.WriteString(file, config)
+	if err := errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	cmd := exec.Command("/usr/bin/rsync", "--server", "--daemon", "--config="+file.Name(), ".")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	return cmd.Run()
+}

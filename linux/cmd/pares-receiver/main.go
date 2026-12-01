@@ -1,0 +1,34 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+
+	"github.com/mamylinx/pares/linux/internal/pares"
+	"golang.org/x/sys/unix"
+)
+
+func main() {
+	unix.Umask(0o077)
+	if len(os.Args) != 2 {
+		os.Exit(1)
+	}
+	store, err := pares.NewStore("")
+	if err == nil {
+		store.Receiver, err = os.Executable()
+	}
+	if err == nil {
+		err = pares.Receive(store, os.Args[1], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout, os.Stderr)
+	}
+	if err == nil {
+		return
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		os.Exit(exit.ExitCode())
+	}
+	fmt.Fprintln(os.Stderr, "Pares receiver:", err)
+	os.Exit(1)
+}

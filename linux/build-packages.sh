@@ -8,9 +8,10 @@ Usage: linux/build-packages.sh {deb|rpm|all} VERSION [OUTPUT_DIR]
 Example: linux/build-packages.sh deb 0.1.0
 Default output: build/linux-packages relative to the repository root.
 
-deb  Requires dpkg-deb. Set DEB_MAINTAINER to 'Name <email>' to override
+deb  Requires dpkg, Go, a C compiler, and the Fyne desktop build libraries.
+     Set DEB_MAINTAINER to 'Name <email>' to override
      the default maintainer from the latest commit.
-rpm  Requires rpmbuild, Python 3, and desktop-file-utils on a Fedora build host.
+rpm  Requires rpmbuild and the build dependencies in packaging/pares.spec.
 all  Builds both Debian and RPM packages.
 USAGE
 }
@@ -38,11 +39,13 @@ version=$2
 [[ $version =~ ^[0-9]+([.][0-9]+)*([~][[:alnum:].]+)?$ ]] ||
     die "Use a numeric version such as 0.1.0 or 0.1.0~rc1."
 case "$format" in
-    deb) require_tool dpkg-deb ;;
+    deb) require_tool dpkg; require_tool dpkg-deb; require_tool go ;;
     rpm) require_tool rpmbuild ;;
     all)
+        require_tool dpkg
         require_tool dpkg-deb
         require_tool rpmbuild
+        require_tool go
         ;;
     *) die "Unknown package format: $format" ;;
 esac
@@ -56,6 +59,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 build_deb() {
     local stage="$work/deb"
+    local architecture
+    architecture=$(dpkg --print-architecture)
     local maintainer=${DEB_MAINTAINER:-}
     local maintainer_pattern='^[^<>[:cntrl:]]+ <[^ <>[:cntrl:]]+@[^ <>[:cntrl:]]+>$'
 
@@ -74,14 +79,14 @@ Package: pares
 Version: $version
 Section: utils
 Priority: optional
-Architecture: all
+Architecture: $architecture
 Maintainer: $maintainer
-Depends: python3 (>= 3.9), python3-tk, openssh-server, openssh-client, rsync, hicolor-icon-theme
+Depends: libc6, libgl1, libx11-6, libxcursor1, libxi6, libxinerama1, libxrandr2, libxxf86vm1, openssh-server, openssh-client, rsync, hicolor-icon-theme
 Description: Pair an Android phone for local folder sync
  Pares Setup pairs one Android phone with a Linux workstation. The
  receiver synchronizes the selected folder over SSH.
 CONTROL
-    dpkg-deb --root-owner-group --build "$stage" "$output/pares_${version}_all.deb"
+    dpkg-deb --root-owner-group --build "$stage" "$output/pares_${version}_${architecture}.deb"
 }
 
 build_rpm() {
@@ -92,13 +97,13 @@ build_rpm() {
         cd -- "$root"
         tar -czf "$top/SOURCES/$source.tar.gz" --transform="s,^,$source/," \
             LICENSE assets/branding/pares-google-play-icon.png \
-            linux/*.py linux/pares-{setup,receiver} linux/pares-setup.desktop \
-            linux/tests/*.py linux/packaging/install.sh
+            linux/go.mod linux/go.sum linux/cmd linux/internal linux/pares-setup.desktop \
+            linux/packaging/install.sh
     )
     rpmbuild -bb --define "_topdir $top" --define "_tmppath $top/tmp" \
         --define "pares_version $version" \
         "$root/linux/packaging/pares.spec"
-    install -m 0644 "$top"/RPMS/noarch/*.rpm "$output/"
+    install -m 0644 "$top"/RPMS/*/*.rpm "$output/"
 }
 
 case "$format" in

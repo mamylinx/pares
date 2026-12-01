@@ -14,6 +14,7 @@
     <application
         android:name=".ParesApplication"
         android:allowBackup="false"
+        android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:extractNativeLibs="true"
         android:icon="@mipmap/pares_launcher"
