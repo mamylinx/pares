@@ -32,7 +32,7 @@ sudo apt install ./pares_0.1.0_all.deb
 sudo dnf install ./pares-0.1.0-1.noarch.rpm
 ```
 
-After installing, open **Pares Setup** from your application menu.
+APT and DNF install any missing OpenSSH server, OpenSSH client, and rsync packages from your configured repositories. After installing, open **Pares Setup** from your application menu.
 
 ### Connect your phone and computer
 

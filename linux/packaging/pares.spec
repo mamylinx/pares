@@ -37,7 +37,7 @@ receiver synchronizes the selected folder over SSH.
 
 %build
 cd linux
-CGO_ENABLED=1 go build -buildvcs=false -trimpath -o pares-setup ./cmd/pares-setup
+CGO_ENABLED=1 go build -buildvcs=false -trimpath -ldflags "-X main.version=%{version}" -o pares-setup ./cmd/pares-setup
 CGO_ENABLED=0 go build -buildvcs=false -trimpath -o pares-receiver ./cmd/pares-receiver
 
 %install
@@ -51,6 +51,7 @@ desktop-file-validate "%{buildroot}%{_datadir}/applications/pares-setup.desktop"
 
 %files
 %license LICENSE
+%license linux/cmd/pares-setup/assets/licenses/downloader.txt
 %{_bindir}/pares-setup
 %{_libexecdir}/pares/
 %{_datadir}/applications/pares-setup.desktop

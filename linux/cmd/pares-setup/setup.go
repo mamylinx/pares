@@ -145,12 +145,15 @@ func (s *setup) header() fyne.CanvasObject {
 	subtitle := label("Sync with Android over SSH.", theme.SizeNameText, false, widget.LowImportance)
 	subtitle.Wrapping = fyne.TextWrapWord
 	s.phoneStatus = newChip()
+	info := widget.NewButtonWithIcon("", theme.InfoIcon(), s.showInfo)
+	info.Importance = widget.LowImportance
+	actions := container.NewHBox(container.NewCenter(s.phoneStatus), info)
 
 	header := container.NewBorder(
 		nil,
 		nil,
 		container.NewCenter(logo),
-		container.NewCenter(s.phoneStatus),
+		container.NewCenter(actions),
 		container.New(
 			layout.NewCustomPaddedVBoxLayout(0),
 			tight(title),

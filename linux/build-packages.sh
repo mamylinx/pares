@@ -71,8 +71,10 @@ build_deb() {
     [[ $maintainer =~ $maintainer_pattern ]] ||
         die "Set DEB_MAINTAINER to 'Name <email>'."
 
-    bash "$root/linux/packaging/install.sh" "$stage/usr" lib
+    PARES_VERSION="$version" bash "$root/linux/packaging/install.sh" "$stage/usr" lib
     install -Dm0644 "$root/LICENSE" "$stage/usr/share/doc/pares/copyright"
+    install -Dm0644 "$root/linux/cmd/pares-setup/assets/licenses/downloader.txt" \
+        "$stage/usr/share/doc/pares/copyright.downloader"
     mkdir -p "$stage/DEBIAN"
     cat > "$stage/DEBIAN/control" <<CONTROL
 Package: pares

@@ -13,7 +13,8 @@ if [[ $# -ge 3 ]]; then
 else
     (
         cd -- "$linux_dir"
-        CGO_ENABLED=1 go build -buildvcs=false -trimpath -o "$private_dir/pares-setup" ./cmd/pares-setup
+        CGO_ENABLED=1 go build -buildvcs=false -trimpath \
+            -ldflags "-X main.version=${PARES_VERSION:-}" -o "$private_dir/pares-setup" ./cmd/pares-setup
         CGO_ENABLED=0 go build -buildvcs=false -trimpath -o "$private_dir/pares-receiver" ./cmd/pares-receiver
     )
     chmod 0755 "$private_dir"/pares-{setup,receiver}
