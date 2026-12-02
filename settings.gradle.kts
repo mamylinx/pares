@@ -19,4 +19,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "pares"
-include(":app")
+include(":pares")
