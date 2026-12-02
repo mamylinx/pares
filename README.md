@@ -36,7 +36,7 @@ After installing, open **Pares Setup** from your application menu.
 
 ### Connect your phone and computer
 
-1. **On Linux**, choose the folder you want to sync and click **Check SSH** (install or start OpenSSH if prompted). Click **Show Pairing QR**.
+1. **On Linux**, open **Pares Setup** to check SSH automatically. If OpenSSH Server is missing, install it with your package manager and reopen Pares Setup. If SSH is stopped, click **Start SSH**. Once SSH is listening, choose the folder you want to sync and click **Show Pairing QR**.
 2. **On Android**, open **Setup**, allow storage and location access, and choose a folder. The default is `Documents/pares`.
 3. Tap **Scan Setup QR**, allow camera access if prompted, and scan the QR code shown in Pares Setup on Linux. Pares pairs and verifies the shared folder over SSH automatically.
 

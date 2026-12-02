@@ -1,6 +1,6 @@
 # Pares on Linux
 
-Pares Setup pairs an Android phone with a dedicated sync folder. The setup window uses Fyne with a Material 3 theme. The receiver runs headlessly as an OpenSSH forced command and uses rsync for transfers.
+Pares Setup pairs an Android phone with a dedicated sync folder. The setup window uses Fyne’s default fonts and Downloader’s light and dark design system. The receiver runs headlessly as an OpenSSH forced command and uses rsync for transfers. [Downloader source](https://github.com/mohsenm4/downloader/tree/173a40d5a8c5adec6c317f184f0139de8503ad85/internal/interface/ui)
 
 ## Build and run
 

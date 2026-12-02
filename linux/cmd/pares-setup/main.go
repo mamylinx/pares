@@ -7,7 +7,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/theme"
 	"github.com/mamylinx/pares/linux/internal/pares"
 	"golang.org/x/sys/unix"
 )
@@ -30,11 +29,11 @@ func main() {
 	}
 
 	application := app.NewWithID("com.pares.setup")
-	application.Settings().SetTheme(materialTheme{Theme: theme.DefaultTheme()})
+	application.Settings().SetTheme(downloaderTheme{})
 	application.SetIcon(paresLogo)
 	window := application.NewWindow("Pares Setup")
 	setup := newSetup(window, store)
-	window.Resize(fyne.NewSize(720, 884))
+	window.Resize(fyne.NewSize(setupWidth, setupHeight))
 	window.CenterOnScreen()
 	window.Show()
 	setup.checkSSH()
