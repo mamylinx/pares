@@ -62,7 +62,7 @@ To sign a release with your own key, set `storeFile`, `storePassword`, `keyAlias
 
 ## Contribute
 
-The Android app is in [`app/`](app/). The Linux setup app, receiver, and packaging scripts are in [`linux/`](linux/). Run the receiver tests from the repository root.
+The Android app is in [`pares/`](pares/). The Linux setup app, receiver, and packaging scripts are in [`linux/`](linux/). Run the receiver tests from the repository root.
 
 ```bash
 python3 -m unittest discover -s linux/tests
