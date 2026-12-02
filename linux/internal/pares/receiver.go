@@ -518,7 +518,8 @@ func (w workspace) daemon(stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	// Preserve the rsync exit status if removing its temporary config fails.
+	defer func() { _ = os.Remove(file.Name()) }()
 	_, err = io.WriteString(file, config)
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err

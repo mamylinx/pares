@@ -165,11 +165,11 @@ func openRegular(path string, before unix.Stat_t) (*os.File, error) {
 	}
 	var current unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &current); err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	if current.Mode&unix.S_IFMT != unix.S_IFREG || current.Nlink != 1 || !sameFile(&current, &before) {
-		file.Close()
+		_ = file.Close()
 		return nil, errors.New("a file changed while it was being read")
 	}
 	return file, nil
@@ -180,7 +180,7 @@ func hashFile(path string, before unix.Stat_t) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	digest := sha256.New()
 	if _, err := io.Copy(digest, file); err != nil {
 		return "", err
@@ -236,7 +236,8 @@ func inventory(root string, device uint64) (map[string]string, error) {
 				if err != nil {
 					return "", err
 				}
-				fmt.Fprintf(digest, "%s\x00%s\n", label, childID)
+				// hash.Hash.Write never returns an error.
+				_, _ = fmt.Fprintf(digest, "%s\x00%s\n", label, childID)
 			}
 			after, err := stat(path)
 			if err != nil {
@@ -285,7 +286,7 @@ func checkPublication(work string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(path)
+	defer func() { _ = os.RemoveAll(path) }()
 	first := filepath.Join(path, "first")
 	second := filepath.Join(path, "second")
 	if err := os.WriteFile(first, []byte("first"), 0o600); err != nil {
@@ -437,7 +438,7 @@ func copyItem(source, destination string, device uint64, depth int) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err

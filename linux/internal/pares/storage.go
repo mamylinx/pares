@@ -148,7 +148,7 @@ func readOwned(path string, private bool) ([]byte, *unix.Stat_t, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	var info unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
 		return nil, nil, err
@@ -173,7 +173,7 @@ func withLock(path string, run func() error) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	var info unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
 		return err
@@ -198,8 +198,11 @@ func atomicWrite(path string, data []byte, mode os.FileMode, check func() error)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
-	defer temp.Close()
+	defer func() {
+		// The write path checks Close before renaming. On success the temp path is gone.
+		_ = temp.Close()
+		_ = os.Remove(temp.Name())
+	}()
 	if err := temp.Chmod(mode); err != nil {
 		return err
 	}
@@ -225,7 +228,7 @@ func syncDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	return file.Sync()
 }
 

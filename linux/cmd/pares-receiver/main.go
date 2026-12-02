@@ -16,7 +16,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Run Pares as your regular Linux user")
 		os.Exit(1)
 	}
-	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[1] == "--pair") {
+	pairing := len(os.Args) == 3 && os.Args[1] == "--pair"
+	if len(os.Args) != 2 && !pairing {
 		os.Exit(1)
 	}
 	store, err := pares.NewStore("")
@@ -24,7 +25,7 @@ func main() {
 		store.Receiver, err = os.Executable()
 	}
 	if err == nil {
-		if len(os.Args) == 3 {
+		if pairing {
 			err = pares.Pair(store, os.Args[2], os.Stdin, os.Stdout)
 		} else {
 			err = pares.Receive(store, os.Args[1], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout, os.Stderr)
