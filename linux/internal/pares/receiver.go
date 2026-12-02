@@ -223,40 +223,20 @@ func (w workspace) control(req request) (response, error) {
 		return nil, save(b.details, operation{Kind: "probe"})
 	case "read", "write", "remove":
 		return w.prepare(req, b)
-	}
-
-	var record operation
-	readErr := readJSON(b.details, &record)
-	switch req.Action {
 	case "finish", "cancel":
-		if errors.Is(readErr, os.ErrNotExist) {
-			return nil, nil
+		return nil, w.finishBatch(req.Action, b)
+	case "probe_commit", "commit":
+		var record operation
+		if err := readJSON(b.details, &record); err != nil {
+			return nil, err
 		}
-		if readErr != nil {
-			return nil, readErr
+		if req.Action == "commit" {
+			return w.commit(record, b)
 		}
-		if req.Action == "finish" && record.Kind != "read" && record.Kind != "probe" && !record.Committed {
-			return nil, errors.New("operation still needs recovery")
-		}
-		if req.Action == "cancel" && (record.Kind == "write" || record.Kind == "remove") && !record.Committed {
-			target, err := pathUnder(w.root, record.Path, w.device)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := stat(b.backup); err == nil {
-				if err := restoreBackup(b.backup, target, w.device); err != nil {
-					return nil, err
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-		}
-		return nil, w.removeBatch(b.path)
-	case "probe_commit":
-		if readErr != nil {
-			return nil, readErr
-		}
-		if record.Kind != "probe" || record.Path != "" || record.Before != nil || record.After != nil || record.Committed {
+
+		isProbe := record.Kind == "probe" && record.Path == ""
+		hasFingerprints := record.Before != nil || record.After != nil
+		if !isProbe || hasFingerprints || record.Committed {
 			return nil, errors.New("invalid verification batch")
 		}
 		expected := fmt.Sprintf("f:%x", sha256.Sum256([]byte(probePayload)))
@@ -264,14 +244,43 @@ func (w workspace) control(req request) (response, error) {
 			return nil, err
 		}
 		return nil, save(b.details, operation{Kind: "read"})
-	case "commit":
-		if readErr != nil {
-			return nil, readErr
-		}
-		return w.commit(record, b)
 	default:
 		return nil, errors.New("unsupported workspace operation")
 	}
+}
+
+func (w workspace) finishBatch(action string, b batch) error {
+	var record operation
+	err := readJSON(b.details, &record)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	canFinish := record.Committed || record.Kind == "read" || record.Kind == "probe"
+	if action == "finish" && !canFinish {
+		return errors.New("operation still needs recovery")
+	}
+	mutatesWorkspace := record.Kind == "write" || record.Kind == "remove"
+	needsRecovery := mutatesWorkspace && !record.Committed
+	if action == "cancel" && needsRecovery {
+		target, err := pathUnder(w.root, record.Path, w.device)
+		if err != nil {
+			return err
+		}
+		_, err = stat(b.backup)
+		switch {
+		case err == nil:
+			if err := restoreBackup(b.backup, target, w.device); err != nil {
+				return err
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return err
+		}
+	}
+	return w.removeBatch(b.path)
 }
 
 func nullable(value string) *string {
@@ -306,11 +315,16 @@ func (w workspace) removeBatch(path string) error {
 // remove requests before any filesystem work happens.
 func validatePrepare(req request) (*string, error) {
 	var before *string
-	if err := json.Unmarshal(req.Before, &before); err != nil ||
-		!validIdentity(before, req.Action == "write") || !validIdentity(req.After, req.Action != "write") {
+	if err := json.Unmarshal(req.Before, &before); err != nil {
 		return nil, errors.New("invalid item fingerprint")
 	}
-	if req.Action != "write" && req.After != nil {
+	isWrite := req.Action == "write"
+	beforeValid := validIdentity(before, isWrite)
+	afterValid := validIdentity(req.After, !isWrite)
+	if !beforeValid || !afterValid {
+		return nil, errors.New("invalid item fingerprint")
+	}
+	if !isWrite && req.After != nil {
 		return nil, errors.New("this operation does not accept a replacement")
 	}
 	return before, nil
@@ -403,7 +417,15 @@ func (w workspace) commit(record operation, b batch) (response, error) {
 				return nil, err
 			}
 		}
-		if err := publication(target, b.stage, b.backup, before, after, w.device); err != nil {
+		plan := publicationPlan{
+			target:      target,
+			stage:       b.stage,
+			backup:      b.backup,
+			before:      before,
+			replacement: after,
+			device:      w.device,
+		}
+		if err := plan.publish(); err != nil {
 			return nil, err
 		}
 		record.Committed = true

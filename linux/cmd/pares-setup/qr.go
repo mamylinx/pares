@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os/user"
 	"time"
 
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	"github.com/mamylinx/pares/linux/internal/pares"
 	qrcode "github.com/skip2/go-qrcode"
 )
@@ -147,4 +153,100 @@ func watchPairing(ctx context.Context, store pares.Store, session pares.TempPair
 		}
 	}()
 	return events
+}
+
+func (s *setup) stopQRSession() {
+	s.qr.stop()
+}
+
+func (s *setup) closeQRDialog() {
+	if s.qrDialog != nil {
+		d := s.qrDialog
+		s.qrDialog = nil
+		d.Hide()
+	}
+}
+
+func (s *setup) showQRDialog() {
+	if s.qrDialog != nil {
+		return
+	}
+	content := container.NewVBox(
+		label("Scan this QR code in the Pares Android app.", theme.SizeNameText, false, widget.MediumImportance),
+		container.NewCenter(s.qrImage),
+		s.qrMeta,
+		container.NewCenter(s.regenQR),
+	)
+	d := dialog.NewCustom("Pair your phone", "Close", inset(content, 8, 8, 12, 12), s.window)
+	d.SetOnClosed(func() {
+		s.qrDialog = nil
+		s.stopQRSession()
+	})
+	s.qrDialog = d
+	d.Show()
+}
+
+func (s *setup) startQRPairing() {
+	s.stopQRSession()
+	s.startWork()
+	go func() {
+		status := pares.CheckSSH(s.ctx)
+		if status.State != pares.SSHListening {
+			s.finishWork(func() {
+				s.updateSSH(status)
+				s.closeQRDialog()
+				s.report("SSH must be listening to show a pairing QR code.")
+			})
+			return
+		}
+		session, qr, err := createPairingQR(s.store, status, pairingQRTTL)
+		if err == nil && s.ctx.Err() != nil {
+			_ = s.store.RemoveTempPairingKey(session.SessionID)
+			return
+		}
+		s.finishWork(func() {
+			s.updateSSH(status)
+			if err != nil {
+				s.closeQRDialog()
+				s.report("Could not generate pairing QR code. " + err.Error())
+				return
+			}
+			qrCtx := s.qr.begin(s.ctx, session)
+			s.qrImage.Image = qr.Image(300)
+			s.qrImage.Refresh()
+			s.qrMeta.SetText(pairingCountdown(session.SessionID, int(pairingQRTTL/time.Second)))
+			s.showQRDialog()
+			go s.watchQR(qrCtx, session)
+		})
+	}()
+}
+
+func (s *setup) watchQR(qrCtx context.Context, session pares.TempPairingSession) {
+	for event := range watchPairing(qrCtx, s.store, session) {
+		fyne.Do(func() {
+			if !s.qr.current(session.SessionID) {
+				return
+			}
+			switch {
+			case event.Paired:
+				s.qr.release()
+				s.closeQRDialog()
+				if err := s.refreshKeys(""); err != nil {
+					s.report("Phone paired, but could not refresh managed keys. " + err.Error())
+					return
+				}
+				s.report("Phone paired over SSH.")
+			case event.Expired:
+				s.qr.release()
+				s.closeQRDialog()
+				s.report("Pairing QR code expired. Generate a new one to pair.")
+			default:
+				s.qrMeta.SetText(pairingCountdown(session.SessionID, event.Remaining))
+			}
+		})
+	}
+}
+
+func pairingCountdown(sessionID string, remainingSeconds int) string {
+	return fmt.Sprintf("Session %s — expires in %ds", sessionID[:8], remainingSeconds)
 }

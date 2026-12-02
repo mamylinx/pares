@@ -86,9 +86,18 @@ func portFromConfig(main, dropIn string) int {
 }
 
 func CheckSSH(ctx context.Context) SSHStatus {
-	port := 0
+	var port int
 	if systemctl, err := exec.LookPath("systemctl"); err == nil {
-		if output, err := commandOutput(ctx, 3*time.Second, systemctl, "show", "--property=ActiveState", "--property=Listen", "--value", "ssh.socket"); err == nil {
+		if output, err := commandOutput(
+			ctx,
+			3*time.Second,
+			systemctl,
+			"show",
+			"--property=ActiveState",
+			"--property=Listen",
+			"--value",
+			"ssh.socket",
+		); err == nil {
 			port = portFromSocket(string(output))
 		}
 	}
@@ -96,18 +105,51 @@ func CheckSSH(ctx context.Context) SSHStatus {
 		port = portFromConfig("/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d")
 	}
 	if !hasCommand("sshd") {
-		return SSHStatus{port, SSHMissing, "OpenSSH Server is missing."}
+		return SSHStatus{
+			Port:    port,
+			State:   SSHMissing,
+			Message: "OpenSSH Server is missing.",
+		}
 	}
 	if !hasCommand("rsync") {
-		return SSHStatus{port, SSHDependency, "Install rsync using your system package manager."}
+		return SSHStatus{
+			Port:    port,
+			State:   SSHDependency,
+			Message: "Install rsync using your system package manager.",
+		}
 	}
 	if keyscan, err := exec.LookPath("ssh-keyscan"); err == nil {
-		if _, err := commandOutput(ctx, 4*time.Second, keyscan, "-t", "ed25519", "-T", "2", "-p", strconv.Itoa(port), "127.0.0.1"); err == nil {
-			return SSHStatus{port, SSHListening, "SSH is listening locally. Verify from your phone."}
+		if _, err := commandOutput(
+			ctx,
+			4*time.Second,
+			keyscan,
+			"-t",
+			"ed25519",
+			"-T",
+			"2",
+			"-p",
+			strconv.Itoa(port),
+			"127.0.0.1",
+		); err == nil {
+			return SSHStatus{
+				Port:    port,
+				State:   SSHListening,
+				Message: "SSH is listening locally. Verify from your phone.",
+			}
 		}
 	}
 	if systemctl, err := exec.LookPath("systemctl"); err == nil {
-		output, _ := commandOutput(ctx, 3*time.Second, systemctl, "show", "--property=ActiveState", "--value", "ssh.service", "sshd.service", "ssh.socket")
+		output, _ := commandOutput(
+			ctx,
+			3*time.Second,
+			systemctl,
+			"show",
+			"--property=ActiveState",
+			"--value",
+			"ssh.service",
+			"sshd.service",
+			"ssh.socket",
+		)
 		states := strings.Fields(string(output))
 		if len(states) > 0 {
 			stopped := true
@@ -115,11 +157,19 @@ func CheckSSH(ctx context.Context) SSHStatus {
 				stopped = stopped && state == "inactive"
 			}
 			if stopped {
-				return SSHStatus{port, SSHInactive, "OpenSSH Server is installed. Its service is stopped."}
+				return SSHStatus{
+					Port:    port,
+					State:   SSHInactive,
+					Message: "OpenSSH Server is installed. Its service is stopped.",
+				}
 			}
 		}
 	}
-	return SSHStatus{port, SSHUnreachable, "SSH is not reachable on the local port. Check the service and listening address."}
+	return SSHStatus{
+		Port:    port,
+		State:   SSHUnreachable,
+		Message: "SSH is not reachable on the local port. Check the service and listening address.",
+	}
 }
 
 func hasCommand(name string) bool {

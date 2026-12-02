@@ -318,47 +318,56 @@ func checkPublication(work string) error {
 	return renameNew(first, filepath.Join(path, "folder"))
 }
 
-func publication(target, stage, backup, old, replacement string, device uint64) error {
-	current, err := observed(target, device)
+type publicationPlan struct {
+	target      string
+	stage       string
+	backup      string
+	before      string
+	replacement string
+	device      uint64
+}
+
+func (p publicationPlan) publish() error {
+	current, err := observed(p.target, p.device)
 	if err != nil {
 		return err
 	}
-	recovered, err := observed(backup, device)
+	recovered, err := observed(p.backup, p.device)
 	if err != nil {
 		return err
 	}
-	if current == replacement && (old == "" || recovered == old) {
+	if current == p.replacement && (p.before == "" || recovered == p.before) {
 		return nil
 	}
-	if (current != "" && current != old) || (old == "" && recovered != "") {
+	if (current != "" && current != p.before) || (p.before == "" && recovered != "") {
 		return errors.New("destination changed; review this item again")
 	}
-	if replacement != "" {
-		if err := expect(stage, replacement, device, "staged item did not verify"); err != nil {
+	if p.replacement != "" {
+		if err := expect(p.stage, p.replacement, p.device, "staged item did not verify"); err != nil {
 			return err
 		}
 	}
-	if old != "" {
-		if current == old && recovered == "" {
-			if err := renameNew(target, backup); err != nil {
+	if p.before != "" {
+		if current == p.before && recovered == "" {
+			if err := renameNew(p.target, p.backup); err != nil {
 				return err
 			}
-			if err := expect(backup, old, device, "destination changed during publication"); err != nil {
-				return errors.Join(err, restoreBackup(backup, target, device))
+			if err := expect(p.backup, p.before, p.device, "destination changed during publication"); err != nil {
+				return errors.Join(err, restoreBackup(p.backup, p.target, p.device))
 			}
-		} else if current != "" || recovered != old {
+		} else if current != "" || recovered != p.before {
 			return errors.New("destination changed; recovery copy was kept")
 		}
 	}
-	if replacement != "" {
-		if err := renameNew(stage, target); err != nil {
-			if old != "" && expect(backup, old, device, "recovery copy changed") == nil {
-				return errors.Join(err, restoreBackup(backup, target, device))
+	if p.replacement != "" {
+		if err := renameNew(p.stage, p.target); err != nil {
+			if p.before != "" && expect(p.backup, p.before, p.device, "recovery copy changed") == nil {
+				return errors.Join(err, restoreBackup(p.backup, p.target, p.device))
 			}
 			return err
 		}
 	}
-	return expect(target, replacement, device, "published item changed; recovery copy was kept")
+	return expect(p.target, p.replacement, p.device, "published item changed; recovery copy was kept")
 }
 
 func restoreBackup(backup, target string, device uint64) error {
