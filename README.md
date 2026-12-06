@@ -10,6 +10,14 @@ Edit a file on your phone, tap **Sync now**, and open the updated copy on Linux.
 
 Choose one folder on each device. Your files travel directly between them over Wi-Fi using SSH and stay on your own devices.
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshot/Desktop.png" alt="Pares Setup on Linux showing the pairing QR code" width="280">
+  <img src="assets/screenshot/mobile_1_Pares.jpg" alt="Pares on Android showing sync status and recent runs" width="159">
+  <img src="assets/screenshot/mobile_2_Pares.jpg" alt="Pares on Android showing pairing and folder settings" width="159">
+</p>
+
 ## Get started
 
 You’ll need an Android 11 or newer phone and a Linux computer that the phone can reach over Wi-Fi.
