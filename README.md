@@ -14,7 +14,7 @@ Choose one folder on each device. Your files travel directly between them over W
 
 You’ll need an Android 11 or newer phone and a Linux computer that the phone can reach over Wi-Fi.
 
-[Build and install the Android app](#build-the-android-app) if you need an APK.
+Signed apk is available [here]([#build-the-android-app](https://github.com/mamylinx/pares/releases/download/v0.1.0/pares-0.1.0-release.apk)).
 
 ### Install on Linux
 
@@ -23,13 +23,13 @@ Download the package for your distribution from [GitHub Releases](https://github
 **Debian or Ubuntu**
 
 ```bash
-sudo apt install ./pares_0.1.0_all.deb
+sudo apt install ./pares_0.1.0_amd64.deb
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install ./pares-0.1.0-1.noarch.rpm
+sudo dnf install ./pares-0.1.0-1.x86_64.rpm
 ```
 
 APT and DNF install any missing OpenSSH server, OpenSSH client, and rsync packages from your configured repositories. After installing, open **Pares Setup** from your application menu.
