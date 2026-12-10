@@ -22,7 +22,7 @@ Choose one folder on each device. Your files travel directly between them over W
 
 You’ll need an Android 11 or newer phone and a Linux computer that the phone can reach over Wi-Fi.
 
-Signed apk is available [here]([#build-the-android-app](https://github.com/mamylinx/pares/releases/download/v0.1.0/pares-0.1.0-release.apk)).
+Download the [signed Android APK](https://github.com/mamylinx/pares/releases/download/v0.1.0/pares-0.1.0-release.apk).
 
 ### Install on Linux
 
